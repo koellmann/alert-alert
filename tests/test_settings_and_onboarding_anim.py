@@ -22,6 +22,7 @@ import native_app
 class _FakeDepsCheckWorker(QObject):
     """Stand-in for DepsCheckWorker — records start(), never runs subprocesses."""
     done = Signal(dict)
+    finished = Signal()
     last = None
 
     def __init__(self):
@@ -31,6 +32,9 @@ class _FakeDepsCheckWorker(QObject):
 
     def start(self):
         self.started = True
+
+    def wait(self, _ms=0):
+        return True
 
 
 _DEPS_OK = {n: {"installed": True, "version": "1.0", "path": "x"}

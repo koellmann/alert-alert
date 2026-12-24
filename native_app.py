@@ -11,16 +11,19 @@ direct ffmpeg export are new here.
 
 Run: python native_app.py
 """
-import os
-import sys
-import uuid
-import subprocess
 import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
 from pathlib import Path
 
 from PySide6.QtCore import (
     Qt, QThread, Signal, QUrl, QRectF, QPointF, QSizeF, QTimer, QPoint, QRect,
-    QPropertyAnimation, QEasingCurve, QVariantAnimation,
+    QPropertyAnimation, QEasingCurve, QVariantAnimation, QSize,
 )
 from PySide6.QtGui import (
     QColor, QPen, QBrush, QPainter, QAction, QPixmap, QIcon, QPainterPath, QRegion, QRadialGradient,
@@ -28,7 +31,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLineEdit, QPushButton, QLabel, QFileDialog, QSlider, QComboBox, QCheckBox,
+    QLineEdit, QPushButton, QLabel, QFileDialog, QSlider, QButtonGroup,
     QGraphicsView, QGraphicsScene, QGraphicsRectItem, QGraphicsPixmapItem, QProgressBar, QFrame,
     QListWidget, QListWidgetItem, QGraphicsDropShadowEffect, QScrollArea,
 )
@@ -38,11 +41,19 @@ from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from app import (
     DOWNLOADS_DIR, YTDLP, FFMPEG, FFPROBE, FFMPEG_DIR, run_subprocess,
     probe_media_file, is_youtube_url, has_deno_runtime, get_env, get_output_dir,
-    set_output_dir, download_separate_audio, INTERNAL_DIR,
+    set_output_dir, download_separate_audio, INTERNAL_DIR, _missing_tool_error, is_writable_dir,
 )
-from ytdlp import build_ytdlp_profiles, run_ytdlp_with_retries
+from ytdlp import build_ytdlp_profiles, explain_download_error, run_ytdlp_with_retries
 
-ACCENT = "#5E8FCB"
+# Colours come from the app icon: amber on night navy. Amber marks only what is
+# selected or what to press next.
+ACCENT, ACCENT_HI, ACCENT_LO = "#FFB547", "#FFC876", "#E89F33"
+BG, PANEL, RAISED, HOVER = "#0D1521", "#121D2B", "#1B2939", "#26374B"
+WELL, LINE, PICKED = "#080E17", "#2A3B50", "#2B2F33"
+TEXT, MUTED, DIM, INK = "#EEF3FA", "#A3B3C7", "#74879E", "#0D1521"
+GOOD, BAD = "#8FD9A8", "#FF9C8C"
+WAVE = "#8FA6C0"
+IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 SAMPLE_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"  # sample clip to try without your own
 
 # label -> aspect ratio (w/h); None = free/original
@@ -53,19 +64,49 @@ RATIOS = {
 
 
 def probe_dimensions(path):
-    """Return (width, height, duration_seconds) via ffprobe."""
+    """Return (width, height, duration_seconds) as the clip is shown on screen.
+
+    Phones store vertical video sideways plus a rotation flag, and ffmpeg applies
+    that flag before the crop filter runs, so the sides swap here as well."""
     try:
         r = run_subprocess(
             [FFPROBE, "-v", "quiet", "-print_format", "json",
              "-show_streams", "-show_format", str(path)], timeout=20)
         info = json.loads(r.stdout or "{}")
-        vs = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
+        vs = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"
+                   and not s.get("disposition", {}).get("attached_pic")), {})
         w = int(vs.get("width", 0) or 0)
         h = int(vs.get("height", 0) or 0)
-        dur = float(info.get("format", {}).get("duration", 0) or 0)
-        return w, h, dur
+        turn = next((int(d["rotation"]) for d in vs.get("side_data_list", []) if "rotation" in d), 0)
+        if turn % 180:
+            w, h = h, w
+        return w, h, _picture_seconds(vs) or float(info.get("format", {}).get("duration", 0) or 0)
     except Exception:
         return 0, 0, 0.0
+
+
+def export_fps(path):
+    """The steady frame rate to export at: the source's own, 60 at most."""
+    r = run_subprocess([FFPROBE, "-v", "quiet", "-print_format", "json", "-select_streams", "v:0",
+                        "-show_entries", "stream=r_frame_rate,avg_frame_rate", str(path)], timeout=20)
+    streams = json.loads(r.stdout or "{}").get("streams") or [{}]
+    for key in ("r_frame_rate", "avg_frame_rate"):  # the first one is a tick rate in some files
+        num, _, den = streams[0].get(key, "").partition("/")
+        if num.isdigit() and den.isdigit() and int(den) and 1 <= int(num) / int(den) <= 121:
+            return streams[0][key] if int(num) / int(den) <= 60 else "60"
+    return "30"
+
+
+def _picture_seconds(stream):
+    """Length of the picture track. The file length also counts sound that runs on
+    after the last frame, and a trim into that part would export short."""
+    if stream.get("duration"):
+        return float(stream["duration"])
+    tag = stream.get("tags", {}).get("DURATION", "")   # Matroska/WebM: 00:00:18.933000000
+    if tag.count(":") == 2:
+        hours, minutes, seconds = tag.split(":")
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    return 0.0
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -75,7 +116,8 @@ class CropItem(QGraphicsRectItem):
     """An aspect-lockable, draggable, resizable crop rectangle whose rect() is
     in source-pixel coordinates (the scene is sized to the source video)."""
 
-    HANDLE = 9  # base handle half-size in scene px (scaled by source size)
+    HANDLE = 5   # drawn handle half-size, in screen px
+    GRAB = 11    # half-size of the area that catches the mouse, in screen px
 
     def __init__(self, on_change=None):
         super().__init__()
@@ -94,12 +136,15 @@ class CropItem(QGraphicsRectItem):
     def set_bounds(self, w, h):
         self._bounds = QRectF(0, 0, w, h)
 
-    def _handle_size(self):
-        return max(self.HANDLE, self._bounds.width() * 0.012)
+    def _scene_px(self, px):
+        """Screen pixels in scene units, so handles look the same on any source."""
+        views = self.scene().views() if self.scene() else []
+        zoom = views[0].transform().m11() if views else 1.0
+        return px / max(zoom, 1e-6)
 
-    def _handles(self):
+    def _handles(self, half):
         r = self.rect()
-        s = self._handle_size()
+        s = self._scene_px(half)
         pts = {
             "tl": r.topLeft(), "tr": r.topRight(), "bl": r.bottomLeft(), "br": r.bottomRight(),
             "t": QPointF(r.center().x(), r.top()), "b": QPointF(r.center().x(), r.bottom()),
@@ -108,7 +153,7 @@ class CropItem(QGraphicsRectItem):
         return {k: QRectF(p.x() - s, p.y() - s, 2 * s, 2 * s) for k, p in pts.items()}
 
     def boundingRect(self):
-        s = self._handle_size()
+        s = self._scene_px(self.GRAB)
         return self.rect().adjusted(-s, -s, s, s)
 
     def paint(self, painter, option, widget=None):
@@ -131,12 +176,12 @@ class CropItem(QGraphicsRectItem):
         # handles
         painter.setPen(QPen(QColor(ACCENT), 0))
         painter.setBrush(QBrush(QColor(ACCENT)))
-        for hr in self._handles().values():
-            painter.drawRect(hr)
+        for hr in self._handles(self.HANDLE).values():
+            painter.drawRoundedRect(hr, hr.width() / 4, hr.width() / 4)
 
     # --- interaction ---
     def _hit(self, pos):
-        for name, hr in self._handles().items():
+        for name, hr in self._handles(self.GRAB).items():
             if hr.contains(pos):
                 return name
         if self.rect().contains(pos):
@@ -193,49 +238,58 @@ class CropItem(QGraphicsRectItem):
         return r
 
     def _resize(self, r, mode, delta):
-        minw = max(16, self._bounds.width() * 0.05)
-        if "l" == mode or "tl" in mode or "bl" in mode:
-            r.setLeft(min(r.left() + delta.x(), r.right() - minw))
-        if mode in ("rt", "tr", "br"):
-            r.setRight(max(r.right() + delta.x(), r.left() + minw))
-        if "t" == mode or "tl" in mode or "tr" in mode:
-            r.setTop(min(r.top() + delta.y(), r.bottom() - minw))
-        if mode in ("b", "bl", "br"):
-            r.setBottom(max(r.bottom() + delta.y(), r.top() + minw))
-        if self._ratio:
-            # lock aspect: derive height from width, anchor sensibly
-            w = r.width()
-            h = w / self._ratio
-            if mode in ("t", "b"):
-                w = r.height() * self._ratio
-                r.setWidth(w) if mode == "b" else r.setLeft(r.right() - w)
-                h = r.height()
-            else:
-                if "t" in mode:
-                    r.setTop(r.bottom() - h)
-                else:
-                    r.setHeight(h)
-        # clamp within bounds
-        r = r.intersected(self._bounds)
-        return r
+        b = self._bounds
+        small = max(16, b.width() * 0.05)
+        left, right = mode in ("l", "tl", "bl"), mode in ("rt", "tr", "br")
+        top, bottom = mode in ("t", "tl", "tr"), mode in ("b", "bl", "br")
+        if not self._ratio:
+            if left:
+                r.setLeft(max(b.left(), min(r.left() + delta.x(), r.right() - small)))
+            if right:
+                r.setRight(min(b.right(), max(r.right() + delta.x(), r.left() + small)))
+            if top:
+                r.setTop(max(b.top(), min(r.top() + delta.y(), r.bottom() - small)))
+            if bottom:
+                r.setBottom(min(b.bottom(), max(r.bottom() + delta.y(), r.top() + small)))
+            return r
+        # Locked shape: the opposite side stays put, and the width is limited by the
+        # room on both axes so the box can never leave the picture or lose its shape.
+        cx, cy = r.center().x(), r.center().y()
+        if left or right:
+            w = r.width() + (-delta.x() if left else delta.x())
+        else:
+            w = (r.height() + (-delta.y() if top else delta.y())) * self._ratio
+        room_w = (r.right() - b.left()) if left else (b.right() - r.left()) if right \
+            else 2 * min(cx - b.left(), b.right() - cx)
+        room_h = (r.bottom() - b.top()) if top else (b.bottom() - r.top()) if bottom \
+            else 2 * min(cy - b.top(), b.bottom() - cy)
+        w = max(small, min(w, room_w, room_h * self._ratio))
+        h = w / self._ratio
+        x = r.right() - w if left else r.left() if right else cx - w / 2
+        y = r.bottom() - h if top else r.top() if bottom else cy - h / 2
+        return QRectF(x, y, w, h)
 
-    def apply_ratio(self, ratio, zoom=1.0):
-        """Set crop to a centered rect of `ratio`, scaled by zoom (0.1..1.0)."""
+    def apply_ratio(self, ratio, zoom=1.0, center=None):
+        """Set the crop to `ratio`, scaled by zoom (0.1..1.0), around `center`
+        (default: the middle of the picture)."""
         self._ratio = ratio
         b = self._bounds
-        if ratio is None:
-            w, h = b.width() * zoom, b.height() * zoom
-        else:
-            # largest rect of this ratio that fits, then * zoom
-            if b.width() / b.height() > ratio:
-                h = b.height(); w = h * ratio
-            else:
-                w = b.width(); h = w / ratio
-            w *= zoom; h *= zoom
-        cx, cy = b.center().x(), b.center().y()
-        r = QRectF(cx - w / 2, cy - h / 2, w, h)
+        w, h = b.width(), b.height()
+        if ratio is not None:
+            w, h = (h * ratio, h) if w / h > ratio else (w, w / ratio)
+        w *= zoom; h *= zoom
+        c = center or b.center()
+        self._set(self._clamp_move(QRectF(c.x() - w / 2, c.y() - h / 2, w, h)))
+
+    def nudge(self, dx, dy):
+        """Move by a fraction of the picture size (keyboard control)."""
+        r = QRectF(self.rect())
+        r.translate(dx * self._bounds.width(), dy * self._bounds.height())
+        self._set(self._clamp_move(r))
+
+    def _set(self, r):
         self.prepareGeometryChange()
-        self.setRect(r.intersected(b))
+        self.setRect(r)
         if self._on_change:
             self._on_change()
 
@@ -259,7 +313,8 @@ class CropView(QGraphicsView):
     def __init__(self):
         super().__init__()
         self.setRenderHint(QPainter.Antialiasing, True)
-        self.setStyleSheet("background:#000; border:none;")
+        self.setFocusPolicy(Qt.NoFocus)  # the arrow keys belong to the player, not to scrolling
+        self.setStyleSheet(f"background:{WELL}; border:none; border-radius:8px;")
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scene = QGraphicsScene(self)
@@ -271,31 +326,42 @@ class CropView(QGraphicsView):
         self.crop = CropItem(on_change=self.viewport().update)
         self._scene.addItem(self.crop)
         self._w = self._h = 0
+        self._still = False
+
+    def _still_frame(self):
+        side = min(self._w, self._h)
+        return QRectF((self._w - side) / 2, (self._h - side) / 2, side, side)
 
     def show_image(self, path):
-        """Preview a still-image override (cover-scaled), or revert to the video."""
-        if path:
-            pm = QPixmap(str(path))
-            if not pm.isNull() and self._w:
-                pm = pm.scaled(int(self._w), int(self._h), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                self.image_item.setPixmap(pm)
-                self.image_item.setOffset((self._w - pm.width()) / 2, (self._h - pm.height()) / 2)
-                self.image_item.show(); self.video_item.hide()
-        else:
-            self.image_item.hide(); self.video_item.show()
+        """Preview a still-image override as the square that gets exported, or
+        revert to the video. The crop box does not apply to a still."""
+        pm = QPixmap(str(path)) if path and self._w else QPixmap()
+        self._still = not pm.isNull()
+        if self._still:
+            f = self._still_frame()
+            side = int(f.width())
+            pm = pm.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            self.image_item.setPixmap(pm.copy((pm.width() - side) // 2, (pm.height() - side) // 2, side, side))
+            self.image_item.setOffset(f.topLeft())
+        self.image_item.setVisible(self._still)
+        self.video_item.setVisible(not self._still)
+        self.crop.setVisible(not self._still)
         self.viewport().update()
 
     def set_source_size(self, w, h):
         self._w, self._h = w, h
         self.video_item.setSize(QSizeF(w, h))
-        self._scene.setSceneRect(0, 0, w, h)
+        m = max(w, h) * 0.05
+        self._scene.setSceneRect(-m, -m, w + 2 * m, h + 2 * m)
         self.crop.set_bounds(w, h)
         self.crop.apply_ratio(None, 1.0)
         self.fit()
 
     def fit(self):
         if self._w and self._h:
-            self.fitInView(QRectF(0, 0, self._w, self._h), Qt.KeepAspectRatio)
+            m = max(self._w, self._h) * 0.012   # room for the handles on the edge
+            self.fitInView(QRectF(-m, -m, self._w + 2 * m, self._h + 2 * m), Qt.KeepAspectRatio)
+            self.crop.prepareGeometryChange()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -303,11 +369,11 @@ class CropView(QGraphicsView):
 
     def drawForeground(self, painter, rect):
         # dim everything in the video frame except the crop hole
-        if not self._w:
+        if not self._w or self._still:
             return
         frame = QRectF(0, 0, self._w, self._h)
         crop = self.crop.rect().intersected(frame)
-        painter.setBrush(QColor(0, 0, 0, 120))
+        painter.setBrush(QColor(6, 11, 18, 165))
         painter.setPen(Qt.NoPen)
         # four bands around the crop
         painter.drawRect(QRectF(frame.left(), frame.top(), frame.width(), crop.top() - frame.top()))
@@ -319,74 +385,162 @@ class CropView(QGraphicsView):
 # ──────────────────────────────────────────────────────────────────────
 # Workers
 # ──────────────────────────────────────────────────────────────────────
-class DownloadWorker(QThread):
+class Cancelled(Exception):
+    pass
+
+
+class _Finished:
+    """What run_ytdlp_with_retries needs from a finished process."""
+    def __init__(self, returncode, stderr):
+        self.returncode, self.stderr = returncode, stderr
+
+
+class ToolWorker(QThread):
+    """A worker that runs one external tool at a time and can stop it."""
+    STALL_S = 120  # no output at all for this long means the tool hangs
+
+    def __init__(self):
+        super().__init__()
+        self._proc = None
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+        self._kill()
+
+    def _kill(self):
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        if sys.platform == "win32":  # yt-dlp.exe runs its real work in a child process
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            proc.kill()
+
+    def run_tool(self, cmd, on_line=None, timeout=None):
+        """Run cmd to its end, pass every output line to on_line, and return the
+        exit code plus the output. Raises Cancelled after cancel()."""
+        if self._cancelled:
+            raise Cancelled()
+        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL,
+                  "text": True, "encoding": "utf-8", "errors": "replace", "env": get_env()}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        try:
+            self._proc = proc = subprocess.Popen(cmd, **kwargs)
+        except FileNotFoundError:
+            raise _missing_tool_error(cmd)
+        if self._cancelled:
+            self._kill()
+        stalled = threading.Event()
+
+        def stop_stalled():
+            stalled.set()
+            self._kill()
+
+        lines, timer = [], None
+        try:
+            while True:
+                timer = threading.Timer(timeout or self.STALL_S, stop_stalled)
+                timer.daemon = True
+                timer.start()
+                line = proc.stdout.readline()
+                timer.cancel()
+                if not line:
+                    break
+                line = line.strip()
+                if line and not (on_line and on_line(line)):
+                    lines.append(line)
+        finally:
+            timer.cancel()
+        code = proc.wait()
+        if self._cancelled:
+            raise Cancelled()
+        if stalled.is_set():
+            lines.append("ERROR: stopped responding")
+        return _Finished(code, "\n".join(lines))
+
+
+class DownloadWorker(ToolWorker):
     progress = Signal(str)
     finished_ok = Signal(str, str)  # (path, title)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, url):
         super().__init__()
         self.url = url
 
+    def _on_line(self, line):
+        m = re.match(r"\[download\]\s+(\d+)(?:\.\d+)?% of", line)
+        if m:
+            self.progress.emit(f"Downloading… {m.group(1)}%")
+        return bool(m)
+
     def run(self):
+        job_dir = DOWNLOADS_DIR / uuid.uuid4().hex
         try:
-            job_dir = DOWNLOADS_DIR / uuid.uuid4().hex
             job_dir.mkdir(parents=True, exist_ok=True)
-            template = str(job_dir / "clip.%(ext)s")
-            title_file = job_dir / "title.txt"
-            youtube = is_youtube_url(self.url)
-
-            def build_cmd(profile, use_sections):
-                cmd = [YTDLP, "--no-playlist", "--force-ipv4", "-f", profile["format"],
-                       "--retries", "5", "--fragment-retries", "5", "-o", template,
-                       "--print-to-file", "%(title)s", str(title_file)]  # capture real title
-                if profile.get("sort"):
-                    cmd += ["-S", profile["sort"]]
-                cmd += profile.get("extra", [])
-                if FFMPEG_DIR:
-                    cmd += ["--ffmpeg-location", FFMPEG_DIR]
-                cmd.append(self.url)
-                return cmd
-
-            profiles = build_ytdlp_profiles("video", youtube=youtube, has_deno=has_deno_runtime())
-
-            def on_attempt(i, total, profile, _s):
-                self.progress.emit(f"Downloading ({i}/{total}) [{profile['name']}]…")
-
-            ok, _stderr, err = run_ytdlp_with_retries(
-                job_dir, file_glob="clip.*", build_cmd=build_cmd, profiles=profiles,
-                section_modes=[False], run_subprocess=run_subprocess, timeout=360,
-                default_error="Download failed", on_attempt=on_attempt, clean_first_attempt=False)
-            if not ok:
-                self.failed.emit(err or "Download failed"); return
-            files = list(job_dir.glob("clip.*"))
-            if not files:
-                self.failed.emit("No file downloaded"); return
-            self.progress.emit("Verifying…")
-            probe = probe_media_file(files[0])
-            if not probe["ok"] or not probe["has_video"]:
-                self.failed.emit(probe["error"] or "No video stream"); return
-            title = ""
-            try:
-                title = title_file.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0]
-            except Exception:
-                pass
-            self.finished_ok.emit(str(files[0]), title)
+            self._download(job_dir)
+            return
+        except Cancelled:
+            self.cancelled.emit()
         except Exception as e:
-            self.failed.emit(str(e))
+            self.failed.emit(explain_download_error(str(e), self.url))
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+    def _download(self, job_dir):
+        template = str(job_dir / "clip.%(ext)s")
+        title_file = job_dir / "title.txt"
+
+        def build_cmd(profile, use_sections):
+            cmd = [YTDLP, "--no-playlist", "--force-ipv4", "-f", profile["format"],
+                   "--retries", "5", "--fragment-retries", "5", "-o", template,
+                   "--newline", "--progress",
+                   "--print-to-file", "%(title)s", str(title_file)]  # capture real title
+            if profile.get("sort"):
+                cmd += ["-S", profile["sort"]]
+            cmd += profile.get("extra", [])
+            if FFMPEG_DIR:
+                cmd += ["--ffmpeg-location", FFMPEG_DIR]
+            cmd.append(self.url)
+            return cmd
+
+        profiles = build_ytdlp_profiles("video", youtube=is_youtube_url(self.url), has_deno=has_deno_runtime())
+
+        def on_attempt(i, total, profile, _s):
+            self.progress.emit("Looking for the video…" if i == 1 else f"Trying another way ({i} of {total})…")
+
+        ok, output, err = run_ytdlp_with_retries(
+            job_dir, file_glob="clip.*", build_cmd=build_cmd, profiles=profiles,
+            section_modes=[False],
+            run_subprocess=lambda cmd, timeout: self.run_tool(cmd, self._on_line),
+            default_error="Download failed", on_attempt=on_attempt, clean_first_attempt=False)
+        files = list(job_dir.glob("clip.*"))
+        if not ok or not files:
+            raise RuntimeError(output or err)
+        self.progress.emit("Checking the file…")
+        probe = probe_media_file(files[0])
+        if not probe["ok"] or not probe["has_video"]:
+            raise RuntimeError("There is no video in this post")
+        try:
+            title = title_file.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0]
+        except (OSError, IndexError):
+            title = ""
+        self.finished_ok.emit(str(files[0]), title)
 
 
 def safe_output_stem(name):
     """Sanitize a user-typed output name into a safe filename stem (no extension,
     no path separators or reserved chars). Returns "" if nothing usable remains."""
-    import re
     raw = str(name or "").strip()
     if not raw:
         return ""
     raw = raw.replace("\\", "/").split("/")[-1]  # last component only — no path traversal
     cleaned = re.sub(r'[<>:"/|?*\x00-\x1f]', "", raw).strip(" .")
     cleaned = re.sub(r'\.(mp4|mov|mkv|webm|avi)$', "", cleaned, flags=re.I).strip()
-    return cleaned[:60]
+    return cleaned[:60].rstrip(" .")
 
 
 def fade_gain(sec, trim_in, trim_out, a_in, a_out):
@@ -405,7 +559,7 @@ def fade_gain(sec, trim_in, trim_out, a_in, a_out):
 
 def build_export_cmd(src, out, crop, trim, out_size, crf, normalize,
                      end_buffer=0, audio_src=None, image_src=None,
-                     afade_in=0.0, afade_out=0.0, vfade_in=0.0, vfade_out=0.0):
+                     afade_in=0.0, afade_out=0.0, vfade_in=0.0, vfade_out=0.0, fps="30"):
     """Construct the ffmpeg export command. Pure function (unit-testable).
 
     audio_src: replace the clip's audio with this file (separate-audio override).
@@ -414,6 +568,9 @@ def build_export_cmd(src, out, crop, trim, out_size, crf, normalize,
     afade_in/afade_out: audio fade-in / fade-out length in seconds (0 = off).
     vfade_in/vfade_out: visual fade-from-black / fade-to-black length in seconds
                         (0 = off). Start/end and audio/visual are all independent.
+    fps: steady output frame rate. A trim rarely falls exactly on a frame, and
+         phone and screen recordings space their frames unevenly; at a steady rate
+         the picture still starts at 0 and ends on time.
     """
     x, y, w, h = crop
     start, end = trim
@@ -423,22 +580,29 @@ def build_export_cmd(src, out, crop, trim, out_size, crf, normalize,
 
     # --- video input (input 0) ---
     if image_src:
-        cmd += ["-loop", "1", "-t", f"{total:.3f}", "-i", str(image_src)]
-        vf = (f"scale={out_size}:{out_size}:force_original_aspect_ratio=increase,"
+        # An animated GIF has its own reader, which knows -ignore_loop but not -loop.
+        loop = ["-ignore_loop", "0"] if str(image_src).lower().endswith(".gif") \
+            else ["-loop", "1", "-framerate", "30"]
+        cmd += [*loop, "-t", f"{total:.3f}", "-i", str(image_src)]
+        vf = (f"fps=30,tpad=stop_mode=clone:stop_duration=0.5,trim=end={total:.3f},scale={out_size}:{out_size}:force_original_aspect_ratio=increase:out_range=tv,"
               f"crop={out_size}:{out_size},setsar=1")
     else:
         cmd += ["-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(src)]
-        vf = (f"crop={w}:{h}:{x}:{y},"
-              f"scale={out_size}:{out_size}:force_original_aspect_ratio=decrease,"
+        # Freeze the last frame for the end buffer (audio ends naturally — tpad+apad
+        # deadlocks ffmpeg). The extra half second is cut again by trim.
+        vf = (f"fps=fps={fps}:start_time=0,"
+              f"tpad=stop_mode=clone:stop_duration={(end_buffer or 0) + 0.5},trim=end={total:.3f},"
+              f"crop={w}:{h}:{x}:{y},"
+              f"scale={out_size}:{out_size}:force_original_aspect_ratio=decrease:out_range=tv,"
               f"pad={out_size}:{out_size}:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
-        if end_buffer and end_buffer > 0:
-            # Freeze last frame (audio ends naturally — tpad+apad deadlocks ffmpeg).
-            vf += f",tpad=stop_mode=clone:stop_duration={end_buffer}"
 
     # Visual fade from/to black over the full output length (incl. end buffer).
-    if vfade_in and vfade_in > 0:
+    # A fade longer than the clip is shortened to fit instead of being dropped.
+    vfade_in, vfade_out = min(vfade_in or 0, total), min(vfade_out or 0, total)
+    afade_in, afade_out = min(afade_in or 0, trim_len), min(afade_out or 0, trim_len)
+    if vfade_in > 0:
         vf += f",fade=t=in:st=0:d={float(vfade_in)}"
-    if vfade_out and vfade_out > 0 and total > vfade_out:
+    if vfade_out > 0:
         vf += f",fade=t=out:st={total - float(vfade_out):.3f}:d={float(vfade_out)}"
 
     # --- audio input ---
@@ -453,10 +617,11 @@ def build_export_cmd(src, out, crop, trim, out_size, crf, normalize,
 
     af = []
     if normalize:
-        af.append("loudnorm=I=-16:TP=-1.5:LRA=11")
-    if afade_in and afade_in > 0:
+        # loudnorm works in 100 ms blocks and rounds the length up to a full one
+        af.append(f"loudnorm=I=-16:TP=-1.5:LRA=11,atrim=end={trim_len:.3f}")
+    if afade_in > 0:
         af.append(f"afade=t=in:st=0:d={float(afade_in)}")
-    if afade_out and afade_out > 0 and trim_len > afade_out:
+    if afade_out > 0:
         af.append(f"afade=t=out:st={trim_len - float(afade_out):.3f}:d={float(afade_out)}")
 
     cmd += ["-map", "0:v:0", "-map", f"{a_idx}:a:0?", "-vf", vf]
@@ -464,6 +629,7 @@ def build_export_cmd(src, out, crop, trim, out_size, crf, normalize,
         cmd += ["-af", ",".join(af)]
     cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-ar", "48000",  # loudnorm hands over 192 kHz, which AAC would store as 96 kHz
             "-movflags", "+faststart"]
     if image_src:
         cmd += ["-t", f"{total:.3f}"]  # bound the looped image
@@ -471,10 +637,27 @@ def build_export_cmd(src, out, crop, trim, out_size, crf, normalize,
     return cmd
 
 
-class ExportWorker(QThread):
+def explain_export_error(output):
+    """Turn ffmpeg output into plain sentences that say what to do."""
+    s = (output or "").lower()
+    if "no space left on device" in s or "not enough space" in s:
+        return "The disk is full. Free some space or pick another save folder in the App menu."
+    if "permission denied" in s or "access is denied" in s:
+        return "Can't write to the save folder. Pick another one with App > Set save folder."
+    if "was not found. open" in s:
+        return "FFmpeg isn't installed yet. Open App > Check dependencies to install it."
+    if "no such file or directory" in s:
+        return "The clip, sound or picture file was moved or deleted. Add it again."
+    if "invalid data found" in s or "could not find codec" in s or "moov atom not found" in s:
+        return "One of the files is damaged or in a format FFmpeg can't read. Try another file."
+    return "FFmpeg couldn't make this clip. Try a different trim, or add the file again."
+
+
+class ExportWorker(ToolWorker):
     progress = Signal(int)
     finished_ok = Signal(str)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, src, out, crop, trim, out_size, crf, normalize,
                  end_buffer=0, audio_src=None, image_src=None,
@@ -488,44 +671,43 @@ class ExportWorker(QThread):
         (src, out, crop, trim, out_size, crf, normalize,
          end_buffer, audio_src, image_src,
          afade_in, afade_out, vfade_in, vfade_out) = self.args
-        cmd = build_export_cmd(src, out, crop, trim, out_size, crf, normalize,
+        out = Path(out)
+        part = out.with_name(f"{out.stem}.part.mp4")  # a stopped export never looks finished
+        cmd = build_export_cmd(src, part, crop, trim, out_size, crf, normalize,
                                end_buffer, audio_src, image_src,
-                               afade_in, afade_out, vfade_in, vfade_out)
-        cmd += ["-progress", "pipe:1", "-nostats"]
+                               afade_in, afade_out, vfade_in, vfade_out, export_fps(src))
+        cmd[1:1] = ["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
         total = max(0.001, trim[1] - trim[0]) + (end_buffer or 0)
+
+        def on_line(line):
+            if line.startswith("out_time_us="):  # out_time_ms holds microseconds as well
+                val = line.split("=", 1)[1]
+                if val.isdigit():
+                    self.progress.emit(min(99, int(int(val) / 1_000_000 / total * 100)))
+            return re.match(r"[a-z_0-9]+=", line) is not None
+
         try:
-            # Merge stderr into stdout so a single read loop drains everything —
-            # avoids the classic deadlock of an undrained stderr pipe filling up.
-            kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
-                      "text": True, "env": get_env()}
-            if sys.platform == "win32":
-                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-            proc = subprocess.Popen(cmd, **kwargs)
-            tail = []
-            for line in proc.stdout:
-                line = line.strip()
-                if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
-                    val = line.split("=", 1)[1]
-                    if val.isdigit():
-                        secs = int(val) / (1_000_000 if "us" in line else 1_000)
-                        self.progress.emit(min(99, int(secs / total * 100)))
-                elif line and not line.startswith(("frame=", "fps=", "bitrate=", "total_size=",
-                                                   "out_time=", "dup_frames=", "drop_frames=",
-                                                   "speed=", "progress=", "stream_")):
-                    tail.append(line)
-            proc.wait()
-            if proc.returncode != 0 or not Path(out).exists():
-                msg = tail[-1] if tail else "ffmpeg failed"
-                self.failed.emit(msg)
-                return
+            done = self.run_tool(cmd, on_line)
+            if done.returncode != 0:
+                print(f"[export] {done.stderr}")
+                raise RuntimeError(done.stderr)
+            os.replace(part, out)
             self.progress.emit(100)
             self.finished_ok.emit(str(out))
+            return
+        except Cancelled:
+            self.cancelled.emit()
         except Exception as e:
-            self.failed.emit(str(e))
+            self.failed.emit(explain_export_error(str(e)))
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class WaveformWorker(QThread):
-    """Render the clip's audio waveform to a PNG via ffmpeg showwavespic."""
+    """Render the clip's audio waveform to a PNG via ffmpeg showwavespic. Emits an
+    empty path when the clip has no sound."""
     done = Signal(str)
 
     def __init__(self, src, out):
@@ -536,12 +718,11 @@ class WaveformWorker(QThread):
         try:
             run_subprocess([FFMPEG, "-y", "-i", str(self.src), "-filter_complex",
                             "aformat=channel_layouts=mono,"
-                            "showwavespic=s=1200x140:colors=#9ec0ff:scale=sqrt",
+                            f"showwavespic=s=2400x240:colors={WAVE}:scale=sqrt",
                             "-frames:v", "1", str(self.out)], timeout=60)
-            if Path(self.out).exists():
-                self.done.emit(str(self.out))
         except Exception:
             pass
+        self.done.emit(str(self.out) if Path(self.out).exists() else "")
 
 
 class AudioWorker(QThread):
@@ -561,9 +742,22 @@ class AudioWorker(QThread):
             if path and Path(path).exists():
                 self.done.emit(str(path))
             else:
-                self.failed.emit("No audio downloaded")
+                self.failed.emit("There's no sound at that link.")
         except Exception as e:
-            self.failed.emit(str(e))
+            self.failed.emit(explain_download_error(str(e), self.url))
+
+
+def explain_install_error(err):
+    s = str(err).lower()
+    if "checksum" in s:
+        return "The download didn't match its publisher's checksum, so nothing was installed. Try again later."
+    if "no space left" in s or "not enough space" in s:
+        return "The disk is full. Free some space, then try again."
+    if "being used by another process" in s or "access is denied" in s or "permission denied" in s:
+        return "The old copy is still in use. Let downloads and exports finish, then try again."
+    if isinstance(err, OSError):  # URLError, timeouts and dropped connections
+        return "Couldn't reach the download server. Check your internet connection, then try again."
+    return "The install didn't work. Try again, or install FFmpeg and yt-dlp yourself."
 
 
 class DepsInstallWorker(QThread):
@@ -581,8 +775,12 @@ class DepsInstallWorker(QThread):
     finished_ok = Signal()
     failed = Signal(str)
 
+    def cancel(self):
+        self._cancelled = True
+
     def __init__(self, missing):
         super().__init__()
+        self._cancelled = False
         # missing: set/list of canonical names from run_deps_check
         self.missing = set(missing)
 
@@ -596,6 +794,7 @@ class DepsInstallWorker(QThread):
                 self.status.emit("Downloading FFmpeg…")
 
                 def ff_cb(done, total):
+                    self._check()
                     self.progress.emit("Downloading FFmpeg…", done, total)
 
                 app._install_ffmpeg_windows(progress_cb=ff_cb)
@@ -605,6 +804,7 @@ class DepsInstallWorker(QThread):
                 self.status.emit("Downloading yt-dlp…")
 
                 def yt_cb(done, total):
+                    self._check()
                     self.progress.emit("Downloading yt-dlp…", done, total)
 
                 app._install_ytdlp_windows(progress_cb=yt_cb)
@@ -625,12 +825,15 @@ class DepsInstallWorker(QThread):
             still_missing = [n for n in ("ffmpeg", "ffprobe", "yt-dlp")
                              if not results.get(n, {}).get("installed")]
             if still_missing:
-                self.failed.emit(
-                    "Still missing after install: " + ", ".join(still_missing))
+                self.failed.emit("Still missing after the install: " + ", ".join(still_missing) + ".")
                 return
             self.finished_ok.emit()
         except Exception as e:
-            self.failed.emit(str(e))
+            self.failed.emit(explain_install_error(e))
+
+    def _check(self):
+        if self._cancelled:
+            raise Cancelled()
 
 
 class DepInstallWorker(QThread):
@@ -667,12 +870,12 @@ class DepInstallWorker(QThread):
             missing = app._required_missing(results)
             self.progress.emit(100, "Done")
             if missing:
-                self.done.emit(False, "Still missing: " + ", ".join(missing))
+                self.done.emit(False, "Still missing: " + ", ".join(missing) + ".")
             else:
                 ver = (results.get("yt-dlp") or {}).get("version") or ""
-                self.done.emit(True, ("Ready." + (f" yt-dlp {ver}" if ver else "")))
+                self.done.emit(True, f"yt-dlp {ver}" if ver else "yt-dlp")
         except Exception as e:
-            self.done.emit(False, str(e))
+            self.done.emit(False, explain_install_error(e))
 
 
 class Scrubber(QWidget):
@@ -680,23 +883,32 @@ class Scrubber(QWidget):
     (Premiere/TikTok style). Click or drag the body to seek; drag a handle to trim."""
     seek_to = Signal(float)              # 0..1 fraction
     trim_changed = Signal(float, float)  # in_frac, out_frac
-    HANDLE = 7  # px hit tolerance
+    GRAB = 10   # px hit tolerance around a handle
+    PAD = 9     # px left free at both ends, so the handles are never cut in half
 
     def __init__(self):
         super().__init__()
-        self.setFixedHeight(74)
-        self.setObjectName("wave")
+        self.setFixedHeight(68)
         self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName("Trim timeline")
+        self.setToolTip("Drag the amber handles to trim, or press I and O at the playhead.")
         self._pix = None
+        self._note = ""
         self._frac = 0.0
         self._in = 0.0
         self._out = 1.0
+        self._gap = 0.01
         self._drag = None
         # fade ramp widths, as fractions of the full duration (0 = no fade)
         self._a_in = self._a_out = self._v_in = self._v_out = 0.0
 
-    def set_image(self, path):
-        self._pix = QPixmap(path); self.update()
+    def set_wave(self, pix, note=""):
+        self._pix, self._note = pix, note
+        self.update()
+
+    def set_min_gap(self, frac):
+        self._gap = min(0.5, frac)
 
     def set_position(self, frac):
         self._frac = max(0.0, min(1.0, frac)); self.update()
@@ -708,86 +920,84 @@ class Scrubber(QWidget):
         self._a_in, self._a_out, self._v_in, self._v_out = a_in, a_out, v_in, v_out
         self.update()
 
+    def _x(self, frac):
+        return self.PAD + frac * max(1, self.width() - 2 * self.PAD)
+
+    def _frac_at(self, x):
+        return max(0.0, min(1.0, (x - self.PAD) / max(1, self.width() - 2 * self.PAD)))
+
     def _hit(self, x):
-        w = self.width() or 1
-        if abs(x - self._in * w) <= self.HANDLE + 2:
-            return "in"
-        if abs(x - self._out * w) <= self.HANDLE + 2:
-            return "out"
-        return "seek"
+        to_in, to_out = abs(x - self._x(self._in)), abs(x - self._x(self._out))
+        if min(to_in, to_out) > self.GRAB:
+            return "seek"
+        return "in" if to_in < to_out or (to_in == to_out and x < self._x(self._in)) else "out"
 
     def paintEvent(self, event):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing, True)
-        w, h = self.width(), self.height()
-        track = QRectF(0, 0, w, h)
-        # track background
-        p.setPen(Qt.NoPen); p.setBrush(QColor("#0c0e13")); p.drawRoundedRect(track, 8, 8)
-        # waveform centered on the track baseline
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        h = self.height()
+        x0, x1 = self._x(0), self._x(1)
+        body = QRectF(x0, 0, x1 - x0, h)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(WELL)); p.drawRoundedRect(QRectF(0, 0, self.width(), h), 8, 8)
+        if not self.isEnabled():
+            return
         if self._pix and not self._pix.isNull():
-            p.drawPixmap(self.rect(), self._pix)
-        # faint center baseline
-        p.setPen(QPen(QColor(255, 255, 255, 22), 1)); p.drawLine(QPointF(0, h / 2), QPointF(w, h / 2))
-        xi, xo = self._in * w, self._out * w
-        px = max(xi, min(self._frac * w, xo))
-        # dim everything outside the trim region
-        p.setPen(Qt.NoPen); p.setBrush(QColor(8, 9, 12, 170))
-        p.drawRect(QRectF(0, 0, xi, h)); p.drawRect(QRectF(xo, 0, w - xo, h))
-        # played progress inside the trim (subtle accent wash up to the playhead)
-        if px > xi:
-            c = QColor(ACCENT); c.setAlpha(48); p.setBrush(c)
-            p.drawRect(QRectF(xi, 0, px - xi, h))
-        # fade ramps inside the trim region — visual = black gradient wedge
-        # (literal fade to/from black), audio = accent envelope line near bottom.
-        def _clampw(frac):
-            return max(0.0, min(frac, self._out - self._in)) * w
-        if self._v_in > 0:
-            vw = _clampw(self._v_in)
-            g = QLinearGradient(xi, 0, xi + vw, 0)
-            g.setColorAt(0, QColor(0, 0, 0, 235)); g.setColorAt(1, QColor(0, 0, 0, 0))
-            p.setPen(Qt.NoPen); p.setBrush(g); p.drawRect(QRectF(xi, 0, vw, h))
-        if self._v_out > 0:
-            vw = _clampw(self._v_out)
-            g = QLinearGradient(xo - vw, 0, xo, 0)
-            g.setColorAt(0, QColor(0, 0, 0, 0)); g.setColorAt(1, QColor(0, 0, 0, 235))
-            p.setPen(Qt.NoPen); p.setBrush(g); p.drawRect(QRectF(xo - vw, 0, vw, h))
-        yb, yt = h - 5, h - 5 - (h * 0.4)
-        ap = QPen(QColor(ACCENT)); ap.setWidth(2); p.setPen(ap); p.setBrush(Qt.NoBrush)
+            p.drawPixmap(body, self._pix, QRectF(self._pix.rect()))
+        elif self._note:
+            p.setPen(QColor(DIM)); p.drawText(body, Qt.AlignCenter, self._note)
+        xi, xo = self._x(self._in), self._x(self._out)
+        px = max(xi, min(self._x(self._frac), xo))
+        p.setPen(Qt.NoPen)
+        c = QColor(WELL); c.setAlpha(185); p.setBrush(c)   # cut parts
+        p.drawRect(QRectF(x0, 0, xi - x0, h)); p.drawRect(QRectF(xo, 0, x1 - xo, h))
+        c = QColor(ACCENT); c.setAlpha(26); p.setBrush(c)
+        p.drawRect(QRectF(xi, 0, xo - xi, h))
+
+        # Fades: the picture is a real fade from/to black, the sound a rising/falling line.
+        span = x1 - x0
+
+        def width_of(frac):
+            return max(0.0, min(frac, self._out - self._in)) * span
+        for frac, left in ((self._v_in, True), (self._v_out, False)):
+            if frac > 0:
+                vw = width_of(frac)
+                x = xi if left else xo - vw
+                g = QLinearGradient(x, 0, x + vw, 0)
+                g.setColorAt(0 if left else 1, QColor(0, 0, 0, 240)); g.setColorAt(1 if left else 0, QColor(0, 0, 0, 0))
+                p.setBrush(g); p.drawRect(QRectF(x, 0, vw, h))
+        p.setPen(QPen(QColor(TEXT), 1.6))
         if self._a_in > 0:
-            aw = _clampw(self._a_in)
-            p.drawLine(QPointF(xi, yb), QPointF(xi + aw, yt))
+            p.drawLine(QPointF(xi, h - 6), QPointF(xi + width_of(self._a_in), 8))
         if self._a_out > 0:
-            aw = _clampw(self._a_out)
-            p.drawLine(QPointF(xo - aw, yt), QPointF(xo, yb))
-        # trim region outline
-        pen = QPen(QColor(ACCENT)); pen.setWidth(2); p.setPen(pen); p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(QRectF(xi + 1, 1, max(1.0, xo - xi - 2), h - 2), 6, 6)
-        # in / out handles with a grip notch
+            p.drawLine(QPointF(xo - width_of(self._a_out), 8), QPointF(xo, h - 6))
+
+        p.setPen(QPen(QColor(ACCENT), 2)); p.setBrush(Qt.NoBrush)
+        p.drawLine(QPointF(xi, 1), QPointF(xo, 1)); p.drawLine(QPointF(xi, h - 1), QPointF(xo, h - 1))
         for x in (xi, xo):
-            p.setPen(Qt.NoPen); p.setBrush(QColor(ACCENT)); p.drawRoundedRect(QRectF(x - 4, 0, 8, h), 3, 3)
-            p.setPen(QPen(QColor("#0d1117"), 1))
-            p.drawLine(QPointF(x, h * 0.36), QPointF(x, h * 0.64))
-        # playhead: bright line + a grabber dot on top
-        p.setPen(QPen(QColor("#ffffff"), 2)); p.drawLine(QPointF(px, 0), QPointF(px, h))
-        p.setPen(Qt.NoPen); p.setBrush(QColor("#ffffff")); p.drawEllipse(QPointF(px, 7), 5, 5)
+            p.setPen(Qt.NoPen); p.setBrush(QColor(ACCENT)); p.drawRoundedRect(QRectF(x - 5, 0, 10, h), 4, 4)
+            p.setPen(QPen(QColor(INK), 1.5)); p.drawLine(QPointF(x, h * 0.36), QPointF(x, h * 0.64))
+        p.setPen(QPen(QColor(INK), 4)); p.drawLine(QPointF(px, 0), QPointF(px, h))
+        p.setPen(QPen(QColor(TEXT), 2)); p.drawLine(QPointF(px, 0), QPointF(px, h))
 
     def mousePressEvent(self, event):
-        if not self.width():
-            return
-        self._drag = self._hit(event.position().x())
+        x = event.position().x()
+        self._drag = self._hit(x)
         if self._drag == "seek":
-            self.seek_to.emit(max(0.0, min(1.0, event.position().x() / self.width())))
+            self.seek_to.emit(self._frac_at(x))
 
     def mouseMoveEvent(self, event):
-        w = self.width() or 1
-        frac = max(0.0, min(1.0, event.position().x() / w))
+        x = event.position().x()
+        frac = self._frac_at(x)
         if self._drag == "in":
-            self._in = min(frac, self._out - 0.01); self.trim_changed.emit(self._in, self._out); self.update()
+            self._in = max(0.0, min(frac, self._out - self._gap))
+            self.trim_changed.emit(self._in, self._out); self.seek_to.emit(self._in); self.update()
         elif self._drag == "out":
-            self._out = max(frac, self._in + 0.01); self.trim_changed.emit(self._in, self._out); self.update()
+            self._out = min(1.0, max(frac, self._in + self._gap))
+            self.trim_changed.emit(self._in, self._out); self.seek_to.emit(self._out); self.update()
         elif self._drag == "seek":
             self.seek_to.emit(frac)
         else:
-            self.setCursor(Qt.SizeHorCursor if self._hit(event.position().x()) in ("in", "out") else Qt.PointingHandCursor)
+            self.setCursor(Qt.SizeHorCursor if self._hit(x) in ("in", "out") else Qt.PointingHandCursor)
 
     def mouseReleaseEvent(self, event):
         self._drag = None
@@ -796,79 +1006,156 @@ class Scrubber(QWidget):
 # ──────────────────────────────────────────────────────────────────────
 # Start screens: shared branded backdrop + first-run welcome + clean empty
 # ──────────────────────────────────────────────────────────────────────
+def paint_icon(name, size=18, color=None):
+    """Line icons drawn in code, so they stay sharp at every display scale."""
+    icon = QIcon()
+    for scale in (1, 1.5, 2, 3):
+        px = round(size * scale)
+        pm = QPixmap(px, px); pm.fill(Qt.transparent)
+        p = QPainter(pm); p.setRenderHint(QPainter.Antialiasing, True); p.scale(px / 24, px / 24)
+        c = QColor(color or TEXT)
+        line = QPen(c, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        path = QPainterPath()
+        if name == "play":
+            path.moveTo(7, 4.5); path.lineTo(19.5, 12); path.lineTo(7, 19.5); path.closeSubpath()
+            p.setPen(line); p.setBrush(c); p.drawPath(path)
+        elif name == "pause":
+            p.setPen(Qt.NoPen); p.setBrush(c)
+            p.drawRoundedRect(QRectF(6, 4, 4.4, 16), 1.4, 1.4); p.drawRoundedRect(QRectF(13.6, 4, 4.4, 16), 1.4, 1.4)
+        elif name == "volume":
+            path.moveTo(4, 9.5); path.lineTo(7.5, 9.5); path.lineTo(12, 5.5); path.lineTo(12, 18.5)
+            path.lineTo(7.5, 14.5); path.lineTo(4, 14.5); path.closeSubpath()
+            p.setPen(line); p.setBrush(c); p.drawPath(path); p.setBrush(Qt.NoBrush)
+            p.drawArc(QRectF(11, 8, 8, 8), -50 * 16, 100 * 16)
+        elif name == "queue":
+            p.setPen(line)
+            for y in (6, 12, 18):
+                p.drawLine(QPointF(4, y), QPointF(20, y))
+        elif name == "collapse":
+            path.moveTo(14.5, 6); path.lineTo(8.5, 12); path.lineTo(14.5, 18)
+            p.setPen(line); p.drawPath(path)
+        p.end()
+        pm.setDevicePixelRatio(scale)
+        icon.addPixmap(pm)
+    return icon
+
+
+def restyle(widget, **props):
+    """Change QSS properties and make Qt apply the matching rules."""
+    for key, value in props.items():
+        widget.setProperty(key, value)
+    widget.style().unpolish(widget); widget.style().polish(widget)
+
+
 class GradientBackdrop(QWidget):
     """Branded navy→amber radial backdrop (web welcome look) filling the window."""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("emptyBackdrop")
+        self.setFocusPolicy(Qt.ClickFocus)
 
     def showEvent(self, event):
         if self.parent():
             self.setGeometry(self.parent().rect())  # always cover the whole window
         super().showEvent(event)
 
+    def focusNextPrevChild(self, forward):
+        """Keep Tab inside this screen; the editor behind it is not visible."""
+        stops = [w for w in self.findChildren(QWidget)
+                 if w.isVisible() and w.isEnabled() and w.focusPolicy() & Qt.TabFocus]
+        if not stops:
+            return False
+        now = self.window().focusWidget()
+        i = stops.index(now) if now in stops else (-1 if forward else 0)
+        stops[(i + (1 if forward else -1)) % len(stops)].setFocus(Qt.TabFocusReason)
+        return True
+
     def paintEvent(self, event):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing, True)
         w, h = self.width(), self.height()
         base = QRadialGradient(w * 0.5, h * 1.15, max(w, h) * 1.25)
-        base.setColorAt(0.0, QColor("#182739")); base.setColorAt(0.62, QColor("#0D1521"))
-        base.setColorAt(1.0, QColor("#0D1521"))
+        base.setColorAt(0.0, QColor("#182739")); base.setColorAt(0.62, QColor(BG))
+        base.setColorAt(1.0, QColor(BG))
         p.fillRect(self.rect(), QBrush(base))
         amber = QRadialGradient(w * 0.5, h * 0.27, max(w, h) * 0.62)
         amber.setColorAt(0.0, QColor(255, 181, 71, 40)); amber.setColorAt(0.6, QColor(255, 181, 71, 0))
         p.fillRect(self.rect(), QBrush(amber))
 
-    @staticmethod
-    def app_icon(size):
+    def app_icon(self, size):
         lp = INTERNAL_DIR / "static" / "img" / "logo.png"
         fav = INTERNAL_DIR / "static" / "favicon.ico"
         if lp.exists():
-            return QPixmap(str(lp)).scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            ratio = self.devicePixelRatioF()
+            pm = QPixmap(str(lp)).scaled(round(size * ratio), round(size * ratio),
+                                         Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pm.setDevicePixelRatio(ratio)
+            return pm
         if fav.exists():
             return QIcon(str(fav)).pixmap(size, size)
         return QPixmap()
 
+    def glowing_icon(self, alpha, blur):
+        icon = QLabel(); icon.setAlignment(Qt.AlignCenter)
+        glow = QGraphicsDropShadowEffect(self); glow.setColor(QColor(255, 181, 71, alpha))
+        glow.setBlurRadius(blur); glow.setOffset(0, 0); icon.setGraphicsEffect(glow)
+        return icon, glow
+
 
 class WelcomeScreen(GradientBackdrop):
-    """First-run onboarding only: glowing icon, wordmark, a led 'Start tour' + Skip."""
+    """The landing screen at every launch: glowing icon, wordmark, 'Get started' + Skip."""
 
     def __init__(self, parent, on_start_tour, on_skip):
         super().__init__(parent)
-        outer = QVBoxLayout(self); outer.setAlignment(Qt.AlignCenter); outer.setContentsMargins(24, 24, 24, 24)
+        outer = QVBoxLayout(self); outer.setAlignment(Qt.AlignCenter); outer.setContentsMargins(24, 16, 24, 16)
         col = QVBoxLayout(); col.setAlignment(Qt.AlignCenter); col.setSpacing(0)
-        icon = QLabel(); icon.setAlignment(Qt.AlignCenter); icon.setPixmap(self.app_icon(120))
-        glow = QGraphicsDropShadowEffect(self); glow.setColor(QColor(255, 181, 71, 175))
-        glow.setBlurRadius(56); glow.setOffset(0, 0); icon.setGraphicsEffect(glow)
+        self.icon, glow = self.glowing_icon(175, 56)
         self._glow = QPropertyAnimation(glow, b"blurRadius", self)
         self._glow.setKeyValueAt(0.0, 46); self._glow.setKeyValueAt(0.5, 82); self._glow.setKeyValueAt(1.0, 46)
         self._glow.setDuration(2800); self._glow.setEasingCurve(QEasingCurve.InOutSine); self._glow.setLoopCount(-1)
-        self._glow.start()
-        col.addWidget(icon, alignment=Qt.AlignCenter); col.addSpacing(22)
-        wordmark = QLabel('Alert<span style="color:#FFB547;">!</span> Alert<span style="color:#EEF4FA;">!</span>')
+        col.addWidget(self.icon, alignment=Qt.AlignCenter); col.addSpacing(18)
+        wordmark = QLabel(f'Alert<span style="color:{ACCENT};">!</span> Alert!')
         wordmark.setTextFormat(Qt.RichText); wordmark.setObjectName("emptyWordmark"); wordmark.setAlignment(Qt.AlignCenter)
-        col.addWidget(wordmark, alignment=Qt.AlignCenter); col.addSpacing(12)
+        col.addWidget(wordmark, alignment=Qt.AlignCenter); col.addSpacing(10)
         head = QLabel("Turn any video into a finished alert clip."); head.setObjectName("emptyTitle"); head.setAlignment(Qt.AlignCenter)
-        col.addWidget(head, alignment=Qt.AlignCenter); col.addSpacing(14)
-        sub = QLabel("Pull a clip from a URL or a file, crop and trim it, and export a clean stream "
-                     "alert. We'll walk you through your first one — about a minute.")
+        col.addWidget(head, alignment=Qt.AlignCenter); col.addSpacing(12)
+        sub = QLabel("Get a clip from a link or a file, crop it, trim it, export it. "
+                     "Your first one takes about a minute.")
         sub.setObjectName("emptySub"); sub.setAlignment(Qt.AlignCenter); sub.setWordWrap(True); sub.setFixedWidth(470)
-        col.addWidget(sub, alignment=Qt.AlignCenter); col.addSpacing(32)
+        col.addWidget(sub, alignment=Qt.AlignCenter); col.addSpacing(26)
         self.start_btn = QPushButton("Get started  →"); self.start_btn.setObjectName("ctaAmber")
-        self.start_btn.setFixedHeight(50); self.start_btn.setMinimumWidth(196); self.start_btn.setCursor(Qt.PointingHandCursor)
-        self.start_btn.clicked.connect(on_start_tour)  # clean pill, no shadow box
-        col.addWidget(self.start_btn, alignment=Qt.AlignCenter); col.addSpacing(18)
+        self.start_btn.setMinimumWidth(210); self.start_btn.setCursor(Qt.PointingHandCursor)
+        self.start_btn.setFocusPolicy(Qt.TabFocus); self.start_btn.clicked.connect(on_start_tour)
+        col.addWidget(self.start_btn, alignment=Qt.AlignCenter); col.addSpacing(12)
         self.skip_btn = QPushButton("Skip"); self.skip_btn.setObjectName("skipLink")
+        self.skip_btn.setToolTip("Go straight to adding a clip")
+        self.skip_btn.setFocusPolicy(Qt.TabFocus)
         self.skip_btn.setCursor(Qt.PointingHandCursor); self.skip_btn.clicked.connect(on_skip)
         col.addWidget(self.skip_btn, alignment=Qt.AlignCenter)
         outer.addLayout(col)
         self._busy_timer = None
         self._busy_dots = 0
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._glow.start(); self.setFocus()
+
+    def hideEvent(self, event):
+        self._glow.stop()  # an endless animation would keep repainting behind the editor
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.icon.setPixmap(self.app_icon(120 if self.height() >= 560 else 72))
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.isAutoRepeat():
+            self.start_btn.click()
+        else:
+            super().keyPressEvent(event)
+
     def set_busy(self, busy):
-        """Animated 'Setting up…' state while the dependency check runs — the
-        click kicks off blocking subprocess checks, so without this the button
-        looks dead until the setup screen appears."""
+        """Animated 'Setting up…' state while the dependency check runs."""
         self.start_btn.setEnabled(not busy)
         self.skip_btn.setEnabled(not busy)
         if busy:
@@ -891,58 +1178,67 @@ class WelcomeScreen(GradientBackdrop):
 class EmptyScreen(GradientBackdrop):
     """Clean centered add screen (no video, no sample) — shown when the queue is empty."""
 
-    def __init__(self, parent, on_url, on_file):
+    def __init__(self, parent, on_url, on_file, on_cancel):
         super().__init__(parent)
-        outer = QVBoxLayout(self); outer.setAlignment(Qt.AlignCenter); outer.setContentsMargins(24, 24, 24, 24)
+        self._busy = False
+        self._on_file, self._on_cancel = on_file, on_cancel
+        outer = QVBoxLayout(self); outer.setAlignment(Qt.AlignCenter); outer.setContentsMargins(24, 16, 24, 16)
         col = QVBoxLayout(); col.setAlignment(Qt.AlignCenter); col.setSpacing(0)
-        icon = QLabel(); icon.setAlignment(Qt.AlignCenter); icon.setPixmap(self.app_icon(82))
-        glow = QGraphicsDropShadowEffect(self); glow.setColor(QColor(255, 181, 71, 110))
-        glow.setBlurRadius(38); glow.setOffset(0, 0); icon.setGraphicsEffect(glow)
-        col.addWidget(icon, alignment=Qt.AlignCenter); col.addSpacing(18)
+        self.icon, _ = self.glowing_icon(110, 38)
+        col.addWidget(self.icon, alignment=Qt.AlignCenter); col.addSpacing(16)
         head = QLabel("Add a clip"); head.setObjectName("emptyTitle"); head.setAlignment(Qt.AlignCenter)
-        col.addWidget(head, alignment=Qt.AlignCenter); col.addSpacing(10)
-        sub = QLabel("Paste a video URL, or open a file from your computer."); sub.setObjectName("emptySub")
-        sub.setAlignment(Qt.AlignCenter); sub.setWordWrap(True); sub.setFixedWidth(420)
-        col.addWidget(sub, alignment=Qt.AlignCenter); col.addSpacing(26)
+        col.addWidget(head, alignment=Qt.AlignCenter); col.addSpacing(8)
+        sub = QLabel("Paste a link from YouTube, TikTok, Instagram or Facebook, or drop a video file here.")
+        sub.setObjectName("emptySub")
+        sub.setAlignment(Qt.AlignCenter); sub.setWordWrap(True); sub.setFixedWidth(440)
+        col.addWidget(sub, alignment=Qt.AlignCenter); col.addSpacing(22)
         self.url = QLineEdit(); self.url.setPlaceholderText("Paste a video URL…")
-        self.url.setObjectName("emptyInput"); self.url.setFixedWidth(440); self.url.setFixedHeight(50)
+        self.url.setAccessibleName("Video URL")
+        self.url.setObjectName("emptyInput"); self.url.setFixedWidth(460)
         self.url.returnPressed.connect(lambda: on_url(self.url.text()))
         col.addWidget(self.url, alignment=Qt.AlignCenter); col.addSpacing(12)
         row = QHBoxLayout(); row.setSpacing(10); row.setAlignment(Qt.AlignCenter)
-        self.b_url = QPushButton("Add URL"); self.b_url.setObjectName("ctaAmber"); self.b_url.setFixedHeight(48); self.b_url.setMinimumWidth(140)
-        self.b_url.setCursor(Qt.PointingHandCursor); self.b_url.clicked.connect(lambda: on_url(self.url.text()))
-        self.b_file = QPushButton("Add file"); self.b_file.setObjectName("ctaGhost"); self.b_file.setFixedHeight(48)
-        self.b_file.setCursor(Qt.PointingHandCursor); self.b_file.clicked.connect(on_file)
-        row.addWidget(self.b_url); row.addWidget(self.b_file)
-        col.addLayout(row); col.addSpacing(14)
+        self.b_url = QPushButton("Add URL"); self.b_url.setObjectName("ctaAmber"); self.b_url.setMinimumWidth(170)
+        self.b_url.clicked.connect(lambda: on_url(self.url.text()))
+        self.b_file = QPushButton("Add file"); self.b_file.setObjectName("ctaGhost"); self.b_file.setMinimumWidth(130)
+        self.b_file.clicked.connect(lambda: self._on_cancel() if self._busy else self._on_file())
+        for b in (self.b_url, self.b_file):
+            b.setCursor(Qt.PointingHandCursor); b.setFocusPolicy(Qt.TabFocus); row.addWidget(b)
+        col.addLayout(row); col.addSpacing(10)
         # Busy/status line — the overlay covers the main editor, so the add
         # progress has to be shown here or the screen looks frozen mid-download.
-        self.status_lbl = QLabel(""); self.status_lbl.setObjectName("emptySub")
-        self.status_lbl.setAlignment(Qt.AlignCenter); self.status_lbl.setWordWrap(True)
-        self.status_lbl.setFixedWidth(440); self.status_lbl.hide()
+        # Its room is reserved, so the form does not jump when a message appears.
+        self.status_lbl = QLabel(""); self.status_lbl.setObjectName("emptyStatus")
+        self.status_lbl.setAlignment(Qt.AlignHCenter | Qt.AlignTop); self.status_lbl.setWordWrap(True)
+        self.status_lbl.setFixedWidth(460); self.status_lbl.setMinimumHeight(58)
         col.addWidget(self.status_lbl, alignment=Qt.AlignCenter)
         outer.addLayout(col)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.url.setFocus()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.icon.setPixmap(self.app_icon(82 if self.height() >= 560 else 56))
+
     def set_busy(self, busy):
+        self._busy = busy
         self.b_url.setText("Adding…" if busy else "Add URL")
         self.b_url.setEnabled(not busy)
-        self.b_file.setEnabled(not busy)
+        self.b_file.setText("Cancel" if busy else "Add file")
         self.url.setEnabled(not busy)
-        if busy:
-            self.status_lbl.show()
+        if not busy:
+            self.url.setFocus()
 
-    def set_status(self, text):
+    def set_status(self, text, kind=""):
         self.status_lbl.setText(text)
-        self.status_lbl.setVisible(bool(text))
+        restyle(self.status_lbl, kind=kind)
 
 
 # ──────────────────────────────────────────────────────────────────────
 # Dependency consent overlay (shown only when ffmpeg/ytdlp are missing)
 # ──────────────────────────────────────────────────────────────────────
-FFMPEG_SOURCE_URL = "https://www.gyan.dev/ffmpeg/builds/"
-YTDLP_SOURCE_URL = "https://github.com/yt-dlp/yt-dlp"
-
-
 class DepsConsentOverlay(GradientBackdrop):
     """Full-screen, non-dismissable-until-resolved consent panel — the first
     pre-onboarding step when tools are missing. Nothing downloads until the user
@@ -956,70 +1252,84 @@ class DepsConsentOverlay(GradientBackdrop):
         self._missing = [n for n in ("ffmpeg", "ffprobe", "yt-dlp")
                          if not results.get(n, {}).get("installed")]
 
-        outer = QVBoxLayout(self); outer.setAlignment(Qt.AlignCenter)
+        outer = QVBoxLayout(self); outer.setAlignment(Qt.AlignCenter); outer.setContentsMargins(16, 12, 16, 12)
         card = QFrame(); card.setObjectName("welcomeCard"); card.setFixedWidth(520)
-        c = QVBoxLayout(card); c.setContentsMargins(36, 34, 36, 30); c.setSpacing(13)
+        c = QVBoxLayout(card); c.setContentsMargins(36, 26, 36, 26); c.setSpacing(12)
 
-        badge = QLabel("!"); badge.setObjectName("welcomeBadge")
-        badge.setAlignment(Qt.AlignCenter); badge.setFixedSize(64, 64)
-        title = QLabel("First-time setup")
-        title.setObjectName("welcomeTitle"); title.setAlignment(Qt.AlignCenter)
+        title = QLabel("Everything is ready" if not self._missing else
+                       "Two free tools to install" if "yt-dlp" in self._missing and len(self._missing) > 1 else
+                       "One free tool to install")
+        title.setObjectName("welcomeTitle")
+        body = QLabel("Alert! Alert! uses FFmpeg to export clips and yt-dlp to get them from links. "
+                      "Nothing downloads until you click." if self._missing else
+                      "FFmpeg and yt-dlp are installed. If downloads or exports act up, get fresh copies here.")
+        body.setObjectName("welcomeSub"); body.setWordWrap(True)
 
-        import re
-        def _shortver(v):
-            v = (v or "").strip()
-            m = re.search(r"\d+(?:\.\d+)+", v)  # clean version number (8.0.1, 2026.03.17)
-            return m.group(0) if m else ""
-        rows = []
-        for key, label in (("ffmpeg", "FFmpeg"), ("ffprobe", "ffprobe"), ("yt-dlp", "yt-dlp")):
-            r = results.get(key, {}); ok = r.get("installed"); ver = _shortver(r.get("version"))
-            rows.append(("✓  " if ok else "✗  ") + label + (f"   {ver}" if ok and ver else ("   not found" if not ok else "")))
-        statuses = QLabel("\n".join(rows)); statuses.setObjectName("depsStatus"); statuses.setAlignment(Qt.AlignCenter)
+        rows = QFrame(); rows.setObjectName("depsRows")
+        grid = QGridLayout(rows); grid.setContentsMargins(16, 10, 16, 10)
+        grid.setHorizontalSpacing(14); grid.setVerticalSpacing(7); grid.setColumnStretch(1, 1)
+        for i, (key, label) in enumerate((("ffmpeg", "FFmpeg"), ("ffprobe", "ffprobe"), ("yt-dlp", "yt-dlp"),
+                                          ("deno", "Deno (optional, helps with YouTube)"))):
+            r = results.get(key, {})
+            ok = bool(r.get("installed"))
+            version = re.search(r"\d+(?:\.\d+)+", r.get("version") or "")
+            mark = QLabel("✓" if ok else "–"); mark.setObjectName("depsMark"); mark.setProperty("ok", ok)
+            state = QLabel((version.group(0) if version else "Installed") if ok else "Not installed")
+            state.setObjectName("muted"); state.setAlignment(Qt.AlignRight)
+            grid.addWidget(mark, i, 0); grid.addWidget(QLabel(label), i, 1); grid.addWidget(state, i, 2)
 
-        if self._missing:
-            body = QLabel("These power downloading and exporting clips. We'll fetch the missing ones "
-                          "from their official sources and verify their checksums — nothing downloads "
-                          "until you click.")
-        else:
-            body = QLabel("FFmpeg and yt-dlp are installed and ready. Re-download them if something "
-                          "seems off, or continue.")
-        body.setObjectName("welcomeSub"); body.setWordWrap(True); body.setAlignment(Qt.AlignCenter)
-        body.setFixedWidth(440)
+        sources = QLabel("From gyan.dev and github.com/yt-dlp, checked against each publisher's SHA-256.")
+        sources.setObjectName("muted"); sources.setWordWrap(True)
 
-        sources = QLabel("Verified with publisher SHA-256 — FFmpeg (gyan.dev) · yt-dlp (github.com/yt-dlp)")
-        sources.setObjectName("depsSources"); sources.setWordWrap(True); sources.setAlignment(Qt.AlignCenter)
-        sources.setFixedWidth(440)
-
-        self.status_lbl = QLabel(""); self.status_lbl.setObjectName("mono")
-        self.status_lbl.setAlignment(Qt.AlignCenter); self.status_lbl.hide()
-        self.bar = QProgressBar(); self.bar.setRange(0, 100); self.bar.hide()
+        self.status_lbl = QLabel(""); self.status_lbl.setObjectName("statusline")
+        self.status_lbl.setWordWrap(True); self.status_lbl.hide()
+        self.bar = QProgressBar(); self.bar.setRange(0, 100); self.bar.setTextVisible(False); self.bar.hide()
 
         btn_row = QHBoxLayout(); btn_row.setSpacing(10)
         if self._missing:
             self.secondary_btn = QPushButton("Skip")
-            self.secondary_btn.clicked.connect(lambda: self._on_continue and self._on_continue())
+            self.secondary_btn.clicked.connect(lambda: self._on_continue())
             self.primary_btn = QPushButton("Download && Install")
-            self.primary_btn.clicked.connect(lambda: self._on_install and self._on_install(self._missing))
+            self.primary_btn.clicked.connect(lambda: self._on_install(self._missing))
         else:
-            self.secondary_btn = QPushButton("Re-download")
-            self.secondary_btn.clicked.connect(lambda: self._on_install and self._on_install(["ffmpeg", "yt-dlp"]))
+            self.secondary_btn = QPushButton("Get fresh copies")
+            self.secondary_btn.clicked.connect(lambda: self._on_install(["ffmpeg", "yt-dlp"]))
             self.primary_btn = QPushButton("Continue  →")
-            self.primary_btn.clicked.connect(lambda: self._on_continue and self._on_continue())
+            self.primary_btn.clicked.connect(lambda: self._on_continue())
         self.primary_btn.setObjectName("primary")
+        for b in (self.secondary_btn, self.primary_btn):
+            b.setFocusPolicy(Qt.TabFocus); b.setCursor(Qt.PointingHandCursor)
         btn_row.addWidget(self.secondary_btn); btn_row.addWidget(self.primary_btn, 1)
 
-        for w in (badge, title, statuses, body, sources):
-            c.addWidget(w, alignment=Qt.AlignCenter)
-        c.addWidget(self.status_lbl)
-        c.addWidget(self.bar)
+        for w in (title, body, rows, sources, self.status_lbl, self.bar):
+            c.addWidget(w)
+        c.addSpacing(4)
         c.addLayout(btn_row)
         outer.addWidget(card)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.setFocus()
+
+    def keyPressEvent(self, event):
+        # Enter continues, but never starts a download: that needs the button itself.
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.isAutoRepeat() \
+                and not self._missing and self.primary_btn.isEnabled():
+            self.primary_btn.click()
+        else:
+            super().keyPressEvent(event)
 
     def set_busy(self, busy):
         self.primary_btn.setEnabled(not busy)
         self.secondary_btn.setEnabled(not busy)
         self.status_lbl.setVisible(busy)
         self.bar.setVisible(busy)
+        restyle(self.status_lbl, kind="")
+
+    def set_error(self, text):
+        self.set_busy(False)
+        self.status_lbl.setText(text); self.status_lbl.show()
+        restyle(self.status_lbl, kind="error")
 
     def set_progress(self, label, done, total):
         if total > 0:
@@ -1027,7 +1337,7 @@ class DepsConsentOverlay(GradientBackdrop):
             self.bar.setValue(min(100, int(done / total * 100)))
             mb = done / (1024 * 1024)
             tmb = total / (1024 * 1024)
-            self.status_lbl.setText(f"{label}  {mb:.1f} / {tmb:.1f} MB")
+            self.status_lbl.setText(f"{label}  {mb:.0f} of {tmb:.0f} MB")
         else:
             # indeterminate — server gave no Content-Length
             self.bar.setRange(0, 0)
@@ -1035,8 +1345,6 @@ class DepsConsentOverlay(GradientBackdrop):
 
     def set_status(self, text):
         self.status_lbl.setText(text)
-        if not self.bar.isVisible():
-            self.bar.show()
         self.bar.setRange(0, 0)
 
 
@@ -1061,8 +1369,11 @@ class TourOverlay(QWidget):
         self.body = QLabel(); self.body.setObjectName("tourBody"); self.body.setWordWrap(True)
         btns = QHBoxLayout(); btns.setSpacing(8)
         self.skip_btn = QPushButton("Skip"); self.skip_btn.clicked.connect(self.finish)
+        self.setFocusPolicy(Qt.ClickFocus)
         self.back_btn = QPushButton("Back"); self.back_btn.clicked.connect(self._back)
         self.next_btn = QPushButton("Next"); self.next_btn.setObjectName("primary"); self.next_btn.clicked.connect(self._next)
+        for b in (self.skip_btn, self.back_btn, self.next_btn):
+            b.setFocusPolicy(Qt.TabFocus)
         btns.addWidget(self.skip_btn); btns.addStretch(1); btns.addWidget(self.back_btn); btns.addWidget(self.next_btn)
         for w in (self.counter, self.title, self.body):
             c.addWidget(w)
@@ -1081,6 +1392,20 @@ class TourOverlay(QWidget):
         self.setGeometry(self.parent().rect())
         self.show(); self.raise_()
         self.relayout()
+        self.setFocus()
+
+    def keyPressEvent(self, event):
+        k = event.key()
+        if k in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Right) and not event.isAutoRepeat():
+            self._next()
+        elif k == Qt.Key_Left:
+            self._back()
+        elif k == Qt.Key_Escape:
+            self.finish()
+        else:
+            super().keyPressEvent(event)
+
+    focusNextPrevChild = GradientBackdrop.focusNextPrevChild
 
     def _target_rect(self):
         w = self._steps[self._i][0]
@@ -1091,7 +1416,8 @@ class TourOverlay(QWidget):
     def relayout(self):
         self.setGeometry(self.parent().rect())
         w, title, body = self._steps[self._i]
-        self.counter.setText(f"STEP {self._i + 1} OF {len(self._steps)}")
+        self.window().panel_scroll.ensureWidgetVisible(self.window().crop_group)
+        self.counter.setText(f"{self._i + 1} of {len(self._steps)}")
         self.title.setText(title); self.body.setText(body)
         self.back_btn.setVisible(self._i > 0)
         self.next_btn.setText("Done" if self._i == len(self._steps) - 1 else "Next")
@@ -1144,7 +1470,7 @@ class TourOverlay(QWidget):
         if not self._hole.isNull():
             hole = QPainterPath(); hole.addRoundedRect(QRectF(self._hole), 10, 10)
             path = path.subtracted(hole)
-        p.fillPath(path, QColor(8, 9, 12, 140))  # lighter scrim — keep the UI readable
+        p.fillPath(path, QColor(6, 11, 18, 165))  # lighter scrim — keep the UI readable
         if not self._hole.isNull():
             grow = (1.0 - self._pulse) * 16       # ring "focuses in" on each step change
             ring = QRectF(self._hole).adjusted(-grow, -grow, grow, grow)
@@ -1168,33 +1494,53 @@ class QueueItem:
         self.w, self.h, self.duration = w, h, duration
         self.crop = None            # (x, y, w, h) px, or None = full frame
         self.ratio = "Original"
+        self.zoom = 100
         self.trim_in = 0.0
         self.trim_out = duration
         self.audio_src = None
         self.image_src = None
-        self.status = ""            # "", "ok", "fail"
+        self.out_name = ""
+        self.wave = None            # QPixmap once rendered; a null one = no sound
+        self.status = ""            # "", "busy", "ok", "fail"
+        self.error = ""
 
 
-class Segmented(QWidget):
+class Slider(QSlider):
+    """A slider that leaves the mouse wheel to the panel it sits in."""
+    def __init__(self, lo, hi, value):
+        super().__init__(Qt.Horizontal)
+        self.setRange(lo, hi); self.setValue(value); self.setFocusPolicy(Qt.TabFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class Segmented(QFrame):
     """A compact row of mutually-exclusive buttons — a friendlier dropdown."""
     changed = Signal(object)
 
-    def __init__(self, items, default, fmt=None):
+    def __init__(self, items, default, fmt=None, label=""):
         super().__init__()
+        self.setObjectName("segbox")
         self._items = list(items)
         self._value = self._items[default]
-        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(6)
+        lay = QHBoxLayout(self); lay.setContentsMargins(2, 2, 2, 2); lay.setSpacing(2)
         self._btns = []
+        self._group = QButtonGroup(self)  # exclusive: one Tab stop, arrow keys choose
         for v in self._items:
-            b = QPushButton(fmt(v) if fmt else str(v)); b.setObjectName("seg"); b.setCheckable(True)
-            b.setChecked(v == self._value)
+            on = v == self._value
+            text = fmt(v) if fmt else str(v)
+            b = QPushButton(text); b.setObjectName("seg"); b.setCheckable(True)
+            b.setAccessibleName(f"{label}: {text}" if label else text)
+            b.setFocusPolicy(Qt.TabFocus if on else Qt.NoFocus)
+            b.setChecked(on)
             b.clicked.connect(lambda _c=False, val=v: self._select(val))
-            lay.addWidget(b); self._btns.append(b)
+            self._group.addButton(b)
+            lay.addWidget(b, 1); self._btns.append(b)
 
     def _select(self, v):
         self._value = v
-        for b, val in zip(self._btns, self._items):
-            b.setChecked(val == v)
+        self._btns[self._items.index(v)].setChecked(True)
         self.changed.emit(v)
 
     def currentData(self):
@@ -1211,14 +1557,32 @@ class DepsCheckWorker(QThread):
         self.done.emit(app.run_deps_check(force=True))
 
 
+class ProbeWorker(QThread):
+    """Read size and length of added files without blocking the window."""
+    probed = Signal(str, str, int, int, float)  # path, title, w, h, seconds
+
+    def __init__(self, files):
+        super().__init__()
+        self.files = files  # [(path, title)]
+
+    def run(self):
+        for path, title in self.files:
+            self.probed.emit(path, title, *probe_dimensions(path))
+
+
 class MainWindow(QMainWindow):
+    NARROW = 1080  # below this width the clip list starts folded away
+    _workers = set()  # every running QThread; outlives the window, see _run
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Alert! Alert!")
         _icon = INTERNAL_DIR / "static" / "favicon.ico"
         if _icon.exists():
             self.setWindowIcon(QIcon(str(_icon)))
-        self.resize(1240, 740)
+        self.setMinimumSize(860, 460)
+        room = self.screen().availableGeometry()   # logical px: 960×~500 on a 1080p screen at 200 %
+        self.resize(min(1280, room.width() - 24), min(800, room.height() - 56))
         self.clip_path = None
         self.duration = 0.0
         self.dl = None
@@ -1228,53 +1592,107 @@ class MainWindow(QMainWindow):
         self.image_src = None
         self.queue = []
         self.cur = -1
-        self._exporting = False
+        self._exporting = False   # a batch is running
+        self._single = False      # one clip is exporting
+        self._adding = 0
+        self._queue_choice = None   # None = follow the window width
+        self._last_output = None
 
         central = QWidget()
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+        self._build_queue(root)
+        self._build_stage(root)
+        self._build_panel(root)
+        self.setCentralWidget(central)
+        self.trim_in = 0.0
+        self.trim_out = 0.0
 
-        # far-left: the batch queue
-        self.qpanel = qpanel = QFrame(); qpanel.setObjectName("qpanel"); qpanel.setFixedWidth(210)
-        qv = QVBoxLayout(qpanel); qv.setContentsMargins(12, 12, 12, 12); qv.setSpacing(10)
-        qhdr_row = QHBoxLayout(); qhdr_row.setContentsMargins(0, 0, 0, 0); qhdr_row.setSpacing(6)
-        qhdr = QLabel("QUEUE"); qhdr.setObjectName("section")
-        qcollapse = QPushButton("‹"); qcollapse.setObjectName("qcollapse"); qcollapse.setFixedSize(24, 22)
-        qcollapse.setToolTip("Collapse the queue"); qcollapse.setCursor(Qt.PointingHandCursor)
-        qcollapse.clicked.connect(self._toggle_queue)
-        qhdr_row.addWidget(qhdr); qhdr_row.addStretch(1); qhdr_row.addWidget(qcollapse)
-        qv.addLayout(qhdr_row)
+        self.player.positionChanged.connect(self.on_position)
+        self.player.durationChanged.connect(self.on_player_duration)
+        self.player.playbackStateChanged.connect(self._reflect_playback)
+
+        self._build_menu()
+        self.welcome = WelcomeScreen(central, self._begin_onboarding, self._skip_onboarding)
+        self.empty = EmptyScreen(central, self._submit_url, self.on_open_file, self._cancel_adding)
+        self.welcome.hide(); self.empty.hide()
+        self._onboarding = False  # True from 'Get started' until the first clip -> starts tour
+        self.deps = None  # created on demand by _show_setup (DepsConsentOverlay)
+        self.deps_worker = None
+        self._deps_results = None   # filled by the check that starts with the app
+        self._deps_wanted = False   # the user is waiting for that check
+        self._deps_check = None
+        self.tour = TourOverlay(central, [
+            (self.src_row, "Your clip is in",
+             "Clips come from this bar. Paste another link and press Add URL, or use Add file."),
+            (self.queue_list, "Your clips",
+             "Every clip you add waits here with its own crop, trim and sound. Click one to edit it."),
+            (self.crop_group, "Crop",
+             "Pick a shape, then drag the box on the video. Box size zooms in."),
+            (self.trim_box, "Trim",
+             "Drag the amber handles to set the start and the end. "
+             "While it plays, press I for the start and O for the end."),
+            (self.foot, "Export",
+             "Export clip saves this one. With more clips in the list, Export all saves every one of them."),
+        ], on_finish=self._tour_done)
+        self.tour.hide()
+        self.setAcceptDrops(True)
+        self.drop_hint = QLabel("Drop it to add the clip", central)
+        self.drop_hint.setObjectName("drophint"); self.drop_hint.setAlignment(Qt.AlignCenter)
+        self.drop_hint.hide()
+        self._set_steps_enabled(False)  # nothing to edit until a clip is loaded
+        self._refresh_queue_ui()
+        self._show_start()
+        QTimer.singleShot(0, lambda: self._deps_check or self._check_dependencies())
+
+    # --- layout: clip list ---
+    def _build_queue(self, root):
+        self.qpanel = QFrame(); self.qpanel.setObjectName("qpanel"); self.qpanel.setFixedWidth(208)
+        qv = QVBoxLayout(self.qpanel); qv.setContentsMargins(12, 12, 12, 12); qv.setSpacing(8)
+        head = QHBoxLayout(); head.setSpacing(6)
+        self.qhdr = QLabel("Clips"); self.qhdr.setObjectName("section")
+        fold = self._icon_btn("collapse", "Hide the clip list", self._toggle_queue)
+        head.addWidget(self.qhdr); head.addStretch(1); head.addWidget(fold)
+        qv.addLayout(head)
         self.queue_list = QListWidget()
+        self.queue_list.setAccessibleName("Clips")
+        self.queue_list.setTextElideMode(Qt.ElideRight)
+        self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.queue_list.setFocusPolicy(Qt.TabFocus)
         self.queue_list.currentRowChanged.connect(self._select_row)
         qv.addWidget(self.queue_list, 1)
-        qrow = QHBoxLayout()
-        self.remove_btn = QPushButton("Remove"); self.remove_btn.clicked.connect(self._remove_item)
-        qrow.addWidget(self.remove_btn)
-        qv.addLayout(qrow)
-        self.export_all_btn = QPushButton("Export All"); self.export_all_btn.setObjectName("primary")
-        self.export_all_btn.clicked.connect(self._export_all)
+        self.remove_btn = self._btn("Remove clip", self._remove_item)
+        qv.addWidget(self.remove_btn)
+        self.export_all_btn = self._btn("Export all", self._export_all)
+        self.export_all_btn.setToolTip("Export every clip in the list (Ctrl+E)")
         qv.addWidget(self.export_all_btn)
-        self.qbar = QProgressBar(); self.qbar.setRange(0, 100); self.qbar.hide()
+        self.qbar = QProgressBar(); self.qbar.setRange(0, 100); self.qbar.setTextVisible(False); self.qbar.hide()
         qv.addWidget(self.qbar)
-        root.addWidget(qpanel)
+        root.addWidget(self.qpanel)
 
-        # left: preview + transport
+    # --- layout: add bar, preview, timeline ---
+    def _build_stage(self, root):
         left = QVBoxLayout()
-        left.setContentsMargins(12, 12, 12, 12)
+        left.setContentsMargins(14, 12, 14, 12); left.setSpacing(8)
         self.src_row = QWidget()
         src = QHBoxLayout(self.src_row); src.setContentsMargins(0, 0, 0, 0); src.setSpacing(8)
-        self.qtoggle_btn = QPushButton("☰"); self.qtoggle_btn.setFixedWidth(38)
-        self.qtoggle_btn.setToolTip("Show / hide the queue")
-        self.qtoggle_btn.clicked.connect(self._toggle_queue)
-        self.url_input = QLineEdit(); self.url_input.setPlaceholderText("Paste a video URL (or drag a file in) to add…")
-        self.load_btn = QPushButton("Add URL")
-        self.file_btn = QPushButton("Add file")
-        src.addWidget(self.qtoggle_btn); src.addWidget(self.url_input)
+        self.qtoggle_btn = self._icon_btn("queue", "Show or hide the clip list", self._toggle_queue)
+        self.url_input = QLineEdit(); self.url_input.setPlaceholderText("Paste a video URL, or drop a file")
+        self.url_input.setAccessibleName("Video URL")
+        self.url_input.returnPressed.connect(self.on_load_url)
+        self.url_input.textEdited.connect(lambda _t: self._adding or self._set_add_status(""))
+        self.load_btn = self._btn("Add URL", self.on_load_url)
+        self.file_btn = self._btn("Add file", self._add_file_or_cancel)
+        src.addWidget(self.qtoggle_btn); src.addWidget(self._step(1, "Clip")); src.addWidget(self.url_input, 1)
         src.addWidget(self.load_btn); src.addWidget(self.file_btn)
         left.addWidget(self.src_row)
+        self.add_lbl = QLabel(""); self.add_lbl.setObjectName("statusline"); self.add_lbl.setWordWrap(True)
+        self.add_lbl.hide()
+        left.addWidget(self.add_lbl)
 
         self.view = CropView()
+        self.view.crop._on_change = self._crop_changed
         left.addWidget(self.view, 1)
 
         self.player = QMediaPlayer()
@@ -1284,172 +1702,207 @@ class MainWindow(QMainWindow):
         self.player.setVideoOutput(self.view.video_item)
         # secondary player to preview a swapped-in audio override
         self.aud_player = QMediaPlayer()
-        self.aud_player.setLoops(QMediaPlayer.Loops.Infinite)
         self.aud_out = QAudioOutput(); self.aud_out.setVolume(0.15)
         self.aud_player.setAudioOutput(self.aud_out)
 
-        # transport: play, volume, trim/time readouts, with the scrubber below
         tr = QHBoxLayout(); tr.setSpacing(10)
-        self.play_btn = QPushButton("▶"); self.play_btn.setFixedWidth(44); self.play_btn.setEnabled(False)
-        vol_ic = QLabel("🔊"); vol_ic.setObjectName("muted")
-        self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setValue(15)
-        self.vol.setFixedWidth(100); self.vol.setToolTip("Preview volume")
+        self.play_btn = self._icon_btn("play", "Play or pause (Space)", self.toggle_play)
+        self.play_btn.setObjectName("play")
+        self.time_lbl = QLabel("0:00.0 / 0:00.0"); self.time_lbl.setObjectName("mono")
+        vol_ic = QLabel(); vol_ic.setPixmap(paint_icon("volume", 18, MUTED).pixmap(QSize(18, 18), self.devicePixelRatioF()))
+        self.vol = Slider(0, 100, 15)
+        self.vol.setFixedWidth(100); self.vol.setToolTip("Preview volume. The export is not affected.")
+        self.vol.setAccessibleName("Preview volume")
         self.vol.valueChanged.connect(self._set_volume)
-        self.trim_lbl = QLabel("In 0:00 · Out 0:00 · 0:00"); self.trim_lbl.setObjectName("mono")
-        self.time_lbl = QLabel("0:00 / 0:00"); self.time_lbl.setObjectName("mono")
-        tr.addWidget(self.play_btn); tr.addWidget(vol_ic); tr.addWidget(self.vol)
-        tr.addStretch(1); tr.addWidget(self.trim_lbl); tr.addSpacing(12); tr.addWidget(self.time_lbl)
+        tr.addWidget(self.play_btn); tr.addWidget(self.time_lbl); tr.addStretch(1)
+        tr.addWidget(vol_ic); tr.addWidget(self.vol)
         left.addLayout(tr)
+
+        self.trim_box = QWidget()
+        tb = QVBoxLayout(self.trim_box); tb.setContentsMargins(0, 0, 0, 0); tb.setSpacing(6)
+        th = QHBoxLayout()
+        self.trim_lbl = QLabel(""); self.trim_lbl.setObjectName("mono"); self.trim_lbl.setTextFormat(Qt.RichText)
+        th.addWidget(self._step(3, "Trim")); th.addStretch(1); th.addWidget(self.trim_lbl)
+        tb.addLayout(th)
         self.scrub = Scrubber()
-        self.scrub.seek_to.connect(lambda f: self.player.setPosition(int(f * self.duration * 1000)))
+        self.scrub.seek_to.connect(self._seek_frac)
         self.scrub.trim_changed.connect(self._on_scrub_trim)
-        left.addWidget(self.scrub)
+        tb.addWidget(self.scrub)
+        left.addWidget(self.trim_box)
         root.addLayout(left, 1)
 
-        # right: controls panel
+    # --- layout: crop and export settings, with the export action always in view ---
+    def _build_panel(self, root):
+        side = QFrame(); side.setObjectName("side"); side.setFixedWidth(336)
+        sv = QVBoxLayout(side); sv.setContentsMargins(0, 0, 0, 0); sv.setSpacing(0)
         panel = QFrame(); panel.setObjectName("panel")
-        p = QVBoxLayout(panel); p.setContentsMargins(20, 18, 20, 18); p.setSpacing(11)
+        p = QVBoxLayout(panel); p.setContentsMargins(18, 14, 18, 14); p.setSpacing(8)
 
-        p.addWidget(self._h("Crop & frame", 1))
+        p.addWidget(self._step(2, "Crop"))
         self.crop_group = QWidget()
-        cg = QVBoxLayout(self.crop_group); cg.setContentsMargins(0, 0, 0, 0); cg.setSpacing(9)
-        self.ratio_box = QGridLayout(); self.ratio_box.setSpacing(7)
+        cg = QVBoxLayout(self.crop_group); cg.setContentsMargins(0, 0, 0, 0); cg.setSpacing(8)
+        chips = QGridLayout(); chips.setSpacing(6)
         self.ratio_btns = {}
+        self._ratio_group = QButtonGroup(self)
         for i, name in enumerate(RATIOS):
             b = QPushButton(name); b.setCheckable(True); b.setObjectName("chip")
+            b.setAccessibleName(f"Crop shape: {name}")
+            b.setFocusPolicy(Qt.TabFocus if name == "Original" else Qt.NoFocus)
+            b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _c, n=name: self.set_ratio(n))
-            self.ratio_box.addWidget(b, i // 4, i % 4)
+            self._ratio_group.addButton(b)
+            chips.addWidget(b, i // 4, i % 4)
             self.ratio_btns[name] = b
         self.ratio_btns["Original"].setChecked(True)
-        cg.addLayout(self.ratio_box)
-        self.zoom = self._slider(cg, "Zoom", 30, 100, 100, "%")
+        cg.addLayout(chips)
+        zr = QHBoxLayout(); zr.setSpacing(10)
+        self.zoom = Slider(30, 100, 100)
+        self.zoom.setAccessibleName("Crop size"); self.zoom.setToolTip("Make the crop box smaller to zoom in (+ and −)")
+        self.zoom_lbl = QLabel("100%"); self.zoom_lbl.setObjectName("mono"); self.zoom_lbl.setFixedWidth(40)
+        self.zoom_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.zoom.valueChanged.connect(self._on_zoom)
+        zr.addWidget(self._field("Box size")); zr.addWidget(self.zoom, 1); zr.addWidget(self.zoom_lbl)
+        cg.addLayout(zr)
+        self.crop_note = QLabel(""); self.crop_note.setObjectName("muted"); self.crop_note.setWordWrap(True)
+        cg.addWidget(self.crop_note)
         p.addWidget(self.crop_group)
+        p.addWidget(self._rule())
 
-        p.addWidget(self._h("Swap audio / visuals — optional"))
-        hint = QLabel("Use a different sound, or replace the video with a still image.")
-        hint.setObjectName("muted"); hint.setWordWrap(True)
-        p.addWidget(hint)
-        ov = QGridLayout(); ov.setSpacing(8)
-        self.aud_file_btn = QPushButton("Audio: file")
-        self.aud_url_btn = QPushButton("Audio: URL")
-        self.img_btn = QPushButton("Visual: image")
-        self.clear_ovr_btn = QPushButton("Reset to clip")
-        ov.addWidget(self.aud_file_btn, 0, 0); ov.addWidget(self.aud_url_btn, 0, 1)
-        ov.addWidget(self.img_btn, 1, 0); ov.addWidget(self.clear_ovr_btn, 1, 1)
-        p.addLayout(ov)
-        self.ovr_lbl = QLabel("Using clip's own audio + video"); self.ovr_lbl.setObjectName("muted")
-        self.ovr_lbl.setWordWrap(True)
-        p.addWidget(self.ovr_lbl)
-
-        p.addWidget(self._h("Export", 2))
+        p.addWidget(self._step(4, "Export"))
         self.export_group = QWidget()
-        eg = QVBoxLayout(self.export_group); eg.setContentsMargins(0, 0, 0, 0); eg.setSpacing(10)
-        self.res = self._segment(eg, "Resolution", ["480", "720", "1080"], 1, lambda v: v,
-                                 tip="Output size of the square alert clip, in pixels.")
+        eg = QVBoxLayout(self.export_group); eg.setContentsMargins(0, 0, 0, 0); eg.setSpacing(6)
+        self.res = self._segment(eg, "Size", ["480", "720", "1080"], 1, None,
+                                 "Alerts are square. This is the width and height in pixels.")
+        self.res.changed.connect(lambda _v: self._update_crop_note())
         self.preset = self._segment(eg, "Quality", ["18", "23", "28"], 1,
                                     {"18": "Best", "23": "Balanced", "28": "Small"}.get,
-                                    tip="Lower CRF = higher quality + bigger file. Balanced (23) is a good default; Small (28) is tightest.")
-        # Independent fade lengths: audio + visual, each with its own in/out.
-        # "Off" = no fade on that edge; otherwise the chosen length (seconds).
-        _fade_opts = ["off", "0.25", "0.5", "1.0"]
-        _fade_fmt = lambda v: "Off" if v == "off" else f"{v}s"
-        self.afade_in = self._segment(eg, "Audio fade in", _fade_opts, 0, _fade_fmt,
-                                      tip="Fade the audio up from silence at the start. Off, or pick a length.")
-        self.afade_out = self._segment(eg, "Audio fade out", _fade_opts, 0, _fade_fmt,
-                                       tip="Fade the audio down to silence at the end. Off, or pick a length.")
-        self.vfade_in = self._segment(eg, "Visual fade in", _fade_opts, 0, _fade_fmt,
-                                      tip="Fade the picture up from black at the start. Off, or pick a length.")
-        self.vfade_out = self._segment(eg, "Visual fade out", _fade_opts, 0, _fade_fmt,
-                                       tip="Fade the picture down to black at the end. Off, or pick a length.")
-        self.buffer = self._segment(eg, "End buffer (freeze)", ["0", "1", "2", "3", "5"], 2,
-                                    lambda v: "None" if v == "0" else f"{v}s",
-                                    tip="Hold the last frame for a few seconds so the alert has room to fade out on stream.")
-        self.normalize = self._segment(eg, "Normalize audio", ["off", "on"], 1, str.capitalize,
-                                       tip="Even out loudness to a consistent target (~-16 LUFS) so alerts aren't wildly louder than each other.")
-        name_box = QWidget(); nv = QVBoxLayout(name_box); nv.setContentsMargins(0, 0, 0, 0); nv.setSpacing(5)
-        nlab = QLabel("Output name (optional)"); nlab.setObjectName("fieldlabel"); nv.addWidget(nlab)
-        self.out_name = QLineEdit(); self.out_name.setPlaceholderText("alert_… (auto)")
-        self.out_name.setToolTip("Name the exported file. Leave blank for an auto name. "
-                                 "Only applies to 'Export current'.")
-        nv.addWidget(self.out_name)
-        eg.addWidget(name_box)
-        self.export_btn = QPushButton("Export current"); self.export_btn.setObjectName("primary")
-        self.export_btn.setEnabled(False)
-        eg.addWidget(self.export_btn)
-        p.addWidget(self.export_group)
-        self.bar = QProgressBar(); self.bar.setRange(0, 100); self.bar.hide()
-        p.addWidget(self.bar)
-        self.status = QLabel("Add a clip to get started."); self.status.setWordWrap(True); self.status.setObjectName("statusline")
-        p.addWidget(self.status)
-        p.addStretch(1)
-        # wrap the controls in a scroll area so they scroll when the window is short
-        pscroll = QScrollArea(); pscroll.setObjectName("panelScroll"); pscroll.setWidgetResizable(True)
-        pscroll.setFixedWidth(320); pscroll.setFrameShape(QFrame.NoFrame)
-        pscroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        pscroll.setWidget(panel)
-        root.addWidget(pscroll)
-
-        self.setCentralWidget(central)
-        self.trim_in = 0.0
-        self.trim_out = 0.0
-
-        # wiring
-        self.load_btn.clicked.connect(self.on_load_url)
-        self.url_input.returnPressed.connect(self.on_load_url)
-        self.file_btn.clicked.connect(self.on_open_file)
-        self.play_btn.clicked.connect(self.toggle_play)
-        self.zoom.valueChanged.connect(lambda _v: self.set_ratio(self._current_ratio_name()))
-        self.aud_file_btn.clicked.connect(self.on_audio_file)
-        self.aud_url_btn.clicked.connect(self.on_audio_url)
-        self.img_btn.clicked.connect(self.on_image_file)
-        self.clear_ovr_btn.clicked.connect(self.on_clear_overrides)
-        self.export_btn.clicked.connect(self.on_export)
+                                    "Best makes the largest file, Small the smallest.")
+        self.buffer = self._segment(eg, "Freeze end", ["0", "1", "2", "3", "5"], 2,
+                                    lambda v: "Off" if v == "0" else f"{v}s",
+                                    "Hold the last picture, so the alert has time to fade out on stream.")
+        self.normalize = self._segment(eg, "Even volume", ["off", "on"], 1, str.capitalize,
+                                       "Bring every alert to the same loudness (about -16 LUFS).")
+        # Independent fade lengths: sound + picture, each with its own in/out.
+        opts = ["off", "0.25", "0.5", "1.0"]
+        fmt = {"off": "Off", "0.25": "¼s", "0.5": "½s", "1.0": "1s"}.get
+        eg.addSpacing(6)
+        eg.addWidget(self._subhead("Fades"))
+        self.afade_in = self._segment(eg, "Sound in", opts, 0, fmt, "Start silent and bring the sound up.")
+        self.afade_out = self._segment(eg, "Sound out", opts, 0, fmt, "Bring the sound down to silence at the end.")
+        self.vfade_in = self._segment(eg, "Picture in", opts, 0, fmt, "Start black and bring the picture up.")
+        self.vfade_out = self._segment(eg, "Picture out", opts, 0, fmt, "Fade the picture to black at the end.")
         for seg in (self.afade_in, self.afade_out, self.vfade_in, self.vfade_out):
             seg.changed.connect(lambda _v: self._refresh_fades())
-        self.player.positionChanged.connect(self.on_position)
-        self.player.durationChanged.connect(self.on_player_duration)
-        self.player.playbackStateChanged.connect(
-            lambda s: self.play_btn.setText("⏸" if s == QMediaPlayer.PlaybackState.PlayingState else "▶"))
+        p.addWidget(self.export_group)
 
-        self._build_menu()
-        self._last_output = None
-        self.welcome = WelcomeScreen(central, self._begin_onboarding, self._skip_onboarding)  # first-run only
-        self.empty = EmptyScreen(central, self._submit_url, self.on_open_file)  # clean add screen
-        self._onboarding = False  # True from 'Get started' until the first clip -> starts tour
-        self.deps = None  # created on demand by _check_dependencies (DepsConsentOverlay)
-        self.deps_worker = None
-        self._missing = []
-        self._missing_deps = []  # set by _check_dependencies; read by onboarding
-        self.tour = TourOverlay(central, [
-            (self.src_row, "Your clip's loaded",
-             "Nice — your first clip is in. This bar up top is where clips come from: paste "
-             "another URL and hit Add URL, or Add file, any time. Let's frame this one."),
-            (self.queue_list, "Your queue",
-             "Every clip you add lands here. Each one keeps its own crop, trim, and audio — "
-             "click a clip to edit it."),
-            (self.crop_group, "Crop & frame",
-             "Pick an aspect ratio and drag the box on the video (or use Zoom) to frame the alert."),
-            (self.scrub, "Trim",
-             "Drag the handles on the timeline to set where the alert starts and ends. "
-             "Or press I and O while it plays to snap them to the playhead."),
-            (self.export_group, "Export",
-             "Set size, quality, fades and normalize. Export current for this clip, or Export All "
-             "to render the whole queue at once."),
-        ], on_finish=self._tour_done)
-        self.tour.hide()
-        self.setAcceptDrops(True)
-        self.drop_hint = QLabel("Drop a video to add it to the queue", central)
-        self.drop_hint.setObjectName("drophint"); self.drop_hint.setAlignment(Qt.AlignCenter)
-        self.drop_hint.hide()
-        self._set_steps_enabled(False)  # nothing to edit until a clip is loaded
-        QTimer.singleShot(0, self._show_start)  # centered start screen until first clip
-        QTimer.singleShot(0, self._check_dependencies)
+        self.swap_group = QWidget()
+        sg = QVBoxLayout(self.swap_group); sg.setContentsMargins(0, 6, 0, 0); sg.setSpacing(6)
+        sg.addWidget(self._subhead("Swap sound or picture"))
+        self.aud_file_btn = self._btn("File…", self.on_audio_file, "small")
+        self.aud_file_btn.setAccessibleName("Swap sound with a file")
+        self.aud_url_btn = self._btn("URL…", self.on_audio_url, "small")
+        self.aud_url_btn.setAccessibleName("Swap sound with a URL")
+        self.img_btn = self._btn("Image…", self.on_image_file, "small")
+        self.img_btn.setAccessibleName("Swap picture with an image")
+        self.clear_ovr_btn = self._btn("Undo swap", self.on_clear_overrides, "link")
+        for label, buttons in (("Sound", (self.aud_file_btn, self.aud_url_btn)), ("Picture", (self.img_btn,))):
+            row = QHBoxLayout(); row.setSpacing(6); row.addWidget(self._field(label))
+            for b in buttons:
+                row.addWidget(b, 1)
+            sg.addLayout(row)
+        self.ovr_lbl = QLabel(""); self.ovr_lbl.setObjectName("muted"); self.ovr_lbl.setWordWrap(True)
+        sg.addWidget(self.ovr_lbl)
+        sg.addWidget(self.clear_ovr_btn, alignment=Qt.AlignLeft)
+        p.addWidget(self.swap_group)
+        p.addStretch(1)
+
+        pscroll = QScrollArea(); pscroll.setObjectName("panelScroll"); pscroll.setWidgetResizable(True)
+        pscroll.setFrameShape(QFrame.NoFrame); pscroll.setFocusPolicy(Qt.NoFocus)
+        pscroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        pscroll.setWidget(panel)
+        self.panel_scroll = pscroll
+        sv.addWidget(pscroll, 1)
+
+        self.foot = QFrame(); self.foot.setObjectName("foot")
+        fv = QVBoxLayout(self.foot); fv.setContentsMargins(18, 12, 18, 12); fv.setSpacing(8)
+        self.out_name = QLineEdit(); self.out_name.setPlaceholderText("File name (optional)")
+        self.out_name.setAccessibleName("File name")
+        self.out_name.setToolTip("Leave this empty for an automatic name.")
+        self.out_name.returnPressed.connect(self.setFocus)
+        fv.addWidget(self.out_name)
+        self.export_btn = self._btn("Export clip", self.on_export, "primary")
+        fv.addWidget(self.export_btn)
+        self.bar = QProgressBar(); self.bar.setRange(0, 100); self.bar.setTextVisible(False); self.bar.hide()
+        fv.addWidget(self.bar)
+        self.status = QLabel(""); self.status.setWordWrap(True); self.status.setObjectName("statusline")
+        self.status.setMinimumHeight(18)
+        fv.addWidget(self.status)
+        self.reveal_btn = self._btn("Show in folder", self._reveal_output, "link"); self.reveal_btn.hide()
+        fv.addWidget(self.reveal_btn, alignment=Qt.AlignLeft)
+        sv.addWidget(self.foot)
+        root.addWidget(side)
+
+    # --- small building blocks ---
+    # Buttons take focus from Tab but not from a click, so that after a click the
+    # Space, I, O and arrow shortcuts still reach the player.
+    def _btn(self, text, on_click, name=""):
+        b = QPushButton(text); b.setObjectName(name); b.setFocusPolicy(Qt.TabFocus)
+        b.setCursor(Qt.PointingHandCursor); b.clicked.connect(lambda _c=False: on_click())
+        return b
+
+    def _icon_btn(self, icon, tip, on_click):
+        b = self._btn("", on_click, "icon"); b.setIcon(paint_icon(icon)); b.setIconSize(QSize(18, 18))
+        b.setToolTip(tip); b.setAccessibleName(tip)
+        return b
+
+    def _step(self, number, text):
+        lbl = QLabel(f'<span style="color:{ACCENT};">{number}</span>&nbsp;&nbsp;{text}')
+        lbl.setTextFormat(Qt.RichText); lbl.setObjectName("step")
+        return lbl
+
+    def _subhead(self, text):
+        lbl = QLabel(text); lbl.setObjectName("section")
+        return lbl
+
+    def _field(self, text):
+        lbl = QLabel(text); lbl.setObjectName("fieldlabel"); lbl.setFixedWidth(80)
+        return lbl
+
+    def _rule(self):
+        line = QFrame(); line.setObjectName("rule"); line.setFixedHeight(1)
+        return line
+
+    def _segment(self, layout, label, items, default, fmt=None, tip=""):
+        row = QHBoxLayout(); row.setSpacing(8)
+        seg = Segmented(items, default, fmt, label)
+        lab = self._field(label)
+        lab.setToolTip(tip); seg.setToolTip(tip)
+        row.addWidget(lab); row.addWidget(seg, 1)
+        layout.addLayout(row)
+        return seg
+
+    def _say(self, text, kind=""):
+        """The one line under the export button. kind: "", "ok" or "error"."""
+        self.status.setText(text)
+        restyle(self.status, kind=kind)
+        self.reveal_btn.hide()
+
+    def _run(self, worker):
+        """Start a QThread and hold on to it. Python would otherwise delete a thread
+        that is still running as soon as its attribute is reused, and Qt aborts."""
+        self._workers.add(worker)
+
+        def ended():
+            worker.wait()
+            self._workers.discard(worker)
+        worker.finished.connect(ended)
+        worker.start()
 
     # --- menu ---
     def _build_menu(self):
         m = self.menuBar().addMenu("&App")
-        a_open = QAction("Open Output Folder", self); a_open.triggered.connect(self._open_output)
-        a_save = QAction("Set Save Folder…", self); a_save.triggered.connect(self._set_save_folder)
+        a_open = QAction("Open output folder", self); a_open.triggered.connect(self._open_output)
+        a_save = QAction("Set save folder…", self); a_save.triggered.connect(self._set_save_folder)
         a_tour = QAction("Take the tour", self); a_tour.triggered.connect(self._menu_tour)
         a_about = QAction("About", self); a_about.triggered.connect(self._about)
         a_update = QAction("Update yt-dlp", self); a_update.triggered.connect(self._update_ytdlp)
@@ -1459,7 +1912,13 @@ class MainWindow(QMainWindow):
         a_console.setChecked(QSettings("deutschmark", "AlertAlert").value("show_console", False, type=bool))
         a_console.toggled.connect(self._toggle_console)
         a_quit = QAction("Quit", self); a_quit.triggered.connect(self.close)
-        for a in (a_open, a_save, a_check, a_update, a_console, a_tour, a_about):
+        for a in (a_open, a_save):
+            m.addAction(a)
+        m.addSeparator()
+        for a in (a_check, a_update, a_console):
+            m.addAction(a)
+        m.addSeparator()
+        for a in (a_tour, a_about):
             m.addAction(a)
         m.addSeparator(); m.addAction(a_quit)
 
@@ -1477,51 +1936,74 @@ class MainWindow(QMainWindow):
             attach_console()
         else:
             detach_console()
-        self.status.setText("Log terminal " + ("shown." if on else "hidden (also applies next launch)."))
+        self._say("Log terminal is on." if on else "Log terminal is off.")
 
     # --- dependency status + yt-dlp update ---
     def _show_deps_status(self):
-        import app
-        from PySide6.QtWidgets import QMessageBox
-        results = app.run_deps_check(force=True)
-        lines = []
-        for k, label in (("ffmpeg", "FFmpeg"), ("ffprobe", "ffprobe"),
-                         ("yt-dlp", "yt-dlp"), ("deno", "Deno (optional)")):
-            r = results.get(k, {})
-            mark = "✓" if r.get("installed") else "✗"
-            ver = r.get("version") or ("not found" if not r.get("installed") else "")
-            lines.append(f"{mark}   {label}{('  —  ' + ver) if ver else ''}")
-        QMessageBox.information(self, "Dependency status", "\n".join(lines))
+        self._say("Checking the tools…")
+        self._deps_wanted = True
+        self._check_dependencies()
 
     def _update_ytdlp(self):
-        self.bar.show(); self.bar.setValue(0)
-        self.status.setText("Updating yt-dlp…")
+        """Progress shows where the user is: on the add screen or in the editor."""
+        self.bar.setValue(0); self.bar.show()
+        self._tell("Updating yt-dlp…")
         self._ytupd = DepInstallWorker(["yt-dlp"])
-        self._ytupd.progress.connect(lambda p, l: (self.bar.setValue(p), self.status.setText(l)))
-        self._ytupd.done.connect(
-            lambda ok, msg: (self.bar.hide(),
-                             self.status.setText(("yt-dlp updated. " + msg) if ok else ("Update failed: " + msg))))
-        self._ytupd.start()
+        self._ytupd.progress.connect(lambda p, l: (self.bar.setValue(p), self._tell(f"Updating yt-dlp… {p}%")))
+        self._ytupd.done.connect(self._ytdlp_updated)
+        self._run(self._ytupd)
+
+    def _ytdlp_updated(self, ok, msg):
+        self.bar.hide()
+        self._tell(f"Updated to {msg}." if ok else msg, "ok" if ok else "error")
+
+    def _tell(self, text, kind=""):
+        self._say(text, kind)
+        if self.empty.isVisible():
+            self.empty.set_status(text, kind)
+
+    def _output_dir(self):
+        """The save folder, or None after telling the user it can't be used."""
+        try:
+            d = get_output_dir()
+        except OSError:
+            d = None
+        if d is None or not is_writable_dir(d):
+            self._tell("Can't write to the save folder. Pick another one with App > Set save folder.", "error")
+            return None
+        return d
 
     def _open_output(self):
-        d = get_output_dir(); d.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(d)) if hasattr(os, "startfile") else None
+        d = self._output_dir()
+        if d and hasattr(os, "startfile"):
+            os.startfile(str(d))
+
+    def _reveal_output(self):
+        if self._last_output and sys.platform == "win32":
+            subprocess.Popen(f'explorer /select,"{Path(self._last_output)}"')
 
     def _set_save_folder(self):
         """Choose where exported clips are written (persisted via settings.json)."""
-        chosen = QFileDialog.getExistingDirectory(
-            self, "Choose save folder", str(get_output_dir()))
+        try:
+            start = str(get_output_dir())
+        except OSError:
+            start = str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Choose save folder", start)
         if not chosen:
             return
-        out = set_output_dir(chosen)
-        self.status.setText(f"Saving exports to {out}")
+        try:
+            out = set_output_dir(chosen)
+        except OSError:
+            self._tell("Can't use that folder. Pick another one.", "error"); return
+        self._tell(f"Exports go to {out}", "ok")
 
     def _about(self):
         from PySide6.QtWidgets import QMessageBox
-        QMessageBox.about(self, "About Alert! Alert!",
-                          "<b>Alert! Alert!</b><br>Native build — trim, crop & export "
-                          "stream alerts fast.<br>Built with PySide6 + ffmpeg.")
+        QMessageBox.about(self, "Alert! Alert!",
+                          "<b>Alert! Alert!</b><br>Crop, trim and export stream alerts, fast.<br><br>"
+                          "By deutschmark. Built with PySide6 and FFmpeg.<br>Apache License 2.0.")
 
+    # --- start screens ---
     def _show_start(self):
         """Launch landing — always the welcome intro (when no clip is open)."""
         if self.queue:
@@ -1535,7 +2017,7 @@ class MainWindow(QMainWindow):
         if self.queue:
             return
         self.welcome.hide()
-        if getattr(self, "deps", None):
+        if self.deps:
             self.deps.hide()
         self.empty.set_busy(False); self.empty.set_status("")  # clear any prior add state
         self.empty.setGeometry(self.centralWidget().rect())
@@ -1546,16 +2028,21 @@ class MainWindow(QMainWindow):
         clip (first run only) starts the guided tour."""
         from PySide6.QtCore import QSettings
         self._onboarding = not QSettings("deutschmark", "AlertAlert").value("onboarded", False, type=bool)
-        # Animate the button and run the dependency check off-thread so the
-        # click feels responsive instead of freezing until the setup appears.
-        self.welcome.set_busy(True)
-        self._deps_check = DepsCheckWorker()
-        self._deps_check.done.connect(self._on_deps_checked)
-        self._deps_check.start()
+        self._deps_wanted = True
+        if self._deps_results is not None:
+            self._on_deps_checked(self._deps_results)
+        else:
+            self.welcome.set_busy(True)
+            if self._deps_check is None:   # normally it started with the app
+                self._check_dependencies()
 
     def _on_deps_checked(self, results):
-        self.welcome.set_busy(False)
-        self._show_setup(results)  # always show the dependency-check step
+        self._deps_results = results
+        if self._deps_wanted:
+            self._deps_wanted = False
+            self.welcome.set_busy(False)
+            self._say("")
+            self._show_setup(results)  # always show the dependency-check step
 
     def _skip_onboarding(self):
         from PySide6.QtCore import QSettings
@@ -1570,27 +2057,20 @@ class MainWindow(QMainWindow):
             self.on_load_url()
 
     def _tour_done(self):
-        self.status.setText("You're set — add a clip to start.")
+        self._say("That's all. Crop, trim, then press Export clip.")
+        self.setFocus()
 
     # --- first-time setup / dependencies ---
     def _check_dependencies(self):
-        """Startup: detect tools (for the status line + setup step). Show nothing
-        here — the welcome is the landing; setup is a step inside onboarding."""
-        import app
-        results = app.run_deps_check(force=True)
-        self._missing_deps = [n for n in ("ffmpeg", "ffprobe", "yt-dlp")
-                              if not results.get(n, {}).get("installed")]
-        if self._missing_deps:
-            self.status.setText("Some tools aren't installed yet — Get started to set them up.")
-        else:
-            self.status.setText("Ready  ·  ✓ FFmpeg   ✓ ffprobe   ✓ yt-dlp")
-        self._show_start()  # welcome is the first screen
+        """Look for the tools off the UI thread: starting yt-dlp.exe takes seconds."""
+        self._deps_check = DepsCheckWorker()
+        self._deps_check.done.connect(self._on_deps_checked)
+        self._run(self._deps_check)
 
-    def _show_setup(self, results=None):
-        import app
-        if results is None:
-            results = app.run_deps_check(force=True)
+    def _show_setup(self, results):
         self.welcome.hide()
+        if self.deps:
+            self.deps.hide(); self.deps.deleteLater()
         self.deps = DepsConsentOverlay(
             self.centralWidget(), results, self._setup_install, self._setup_continue)
         self.deps.setGeometry(self.centralWidget().rect())
@@ -1602,43 +2082,46 @@ class MainWindow(QMainWindow):
         self.deps_worker.progress.connect(self.deps.set_progress)
         self.deps_worker.status.connect(self.deps.set_status)
         self.deps_worker.finished_ok.connect(self._setup_continue)
-        self.deps_worker.failed.connect(self._on_deps_failed)
-        self.deps_worker.start()
+        self.deps_worker.failed.connect(self.deps.set_error)
+        self._run(self.deps_worker)
 
     def _setup_continue(self):
         from PySide6.QtCore import QSettings
         QSettings("deutschmark", "AlertAlert").setValue("onboarded", True)
-        self._missing_deps = []
-        if getattr(self, "deps", None):
+        if self.deps:
             self.deps.hide(); self.deps.deleteLater(); self.deps = None
         self._show_add()  # the _onboarding flag persists → first clip starts the tour
 
-    def _on_deps_failed(self, msg):
-        from PySide6.QtWidgets import QMessageBox
-        self.deps.set_busy(False)
-        QMessageBox.warning(
-            self, "Install failed",
-            f"Could not install the required tools:\n\n{msg}\n\n"
-            "You can retry, or install them manually:\n"
-            f"• FFmpeg: {FFMPEG_SOURCE_URL}\n"
-            f"• yt-dlp: {YTDLP_SOURCE_URL}")
-
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if getattr(self, "deps", None) and self.deps.isVisible():
-            self.deps.setGeometry(self.centralWidget().rect())
-        if getattr(self, "tour", None) and self.tour.isVisible():
-            self.tour.relayout()
-        for scr in ("welcome", "empty"):
-            s = getattr(self, scr, None)
-            if s and s.isVisible():
+        for name in ("welcome", "empty", "deps", "drop_hint"):
+            s = getattr(self, name, None)
+            if s is not None:
                 s.setGeometry(self.centralWidget().rect())
-        if getattr(self, "drop_hint", None):
-            self.drop_hint.setGeometry(self.centralWidget().rect())
+        self._place_queue()
+        if getattr(self, "tour", None) and self.tour.isVisible():
+            QTimer.singleShot(0, self.tour.relayout)
+
+    def closeEvent(self, event):
+        """Stop running tools first: an export must not live on as an orphan ffmpeg,
+        and Qt aborts when a thread is destroyed while it runs."""
+        self.player.stop(); self.aud_player.stop()
+        for w in list(self._workers):
+            if hasattr(w, "cancel"):
+                w.cancel()
+        for w in list(self._workers):
+            w.wait(3000 if hasattr(w, "cancel") else 50)
+        super().closeEvent(event)
 
     # --- queue toggle / sample / drag-and-drop ---
+    def _place_queue(self):
+        show = self._queue_choice if self._queue_choice is not None else self.width() >= self.NARROW
+        self.qpanel.setVisible(show)
+        self.qtoggle_btn.setVisible(not show)
+
     def _toggle_queue(self):
-        self.qpanel.setVisible(not self.qpanel.isVisible())
+        self._queue_choice = not self.qpanel.isVisible()
+        self._place_queue()
 
     def on_sample(self):
         sample = INTERNAL_DIR / "static" / "sample.mp4"
@@ -1660,126 +2143,137 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event):
         self.drop_hint.hide()
         md = event.mimeData()
-        added = False
-        for url in md.urls():
-            if url.isLocalFile():
-                self._add_source(url.toLocalFile()); added = True
-            elif url.toString().startswith(("http://", "https://")):
-                self.url_input.setText(url.toString()); self.on_load_url(); added = True
-        if not added and md.hasText() and md.text().strip().startswith(("http://", "https://")):
-            self.url_input.setText(md.text().strip()); self.on_load_url()
+        files = [(u.toLocalFile(), "") for u in md.urls() if u.isLocalFile()]
+        links = [u.toString() for u in md.urls() if u.scheme() in ("http", "https")]
+        if not files and not links and md.text().strip().startswith(("http://", "https://")):
+            links = [md.text().strip()]
+        if files:
+            self._probe(files)
+        for link in links:
+            self.url_input.setText(link); self.on_load_url()
         event.acceptProposedAction()
 
-    # --- ui helpers ---
-    def _h(self, text, num=None):
-        row = QWidget()
-        h = QHBoxLayout(row); h.setContentsMargins(0, 6, 0, 2); h.setSpacing(9)
-        if num is not None:
-            badge = QLabel(str(num)); badge.setObjectName("stepbadge")
-            badge.setFixedSize(22, 22); badge.setAlignment(Qt.AlignCenter)
-            h.addWidget(badge)
-        lbl = QLabel(text.upper()); lbl.setObjectName("section")
-        h.addWidget(lbl); h.addStretch(1)
-        return row
-
-    def _slider(self, layout, label, lo, hi, val, suffix=""):
-        row = QHBoxLayout(); row.setSpacing(10)
-        lab = QLabel(label); lab.setObjectName("fieldlabel"); row.addWidget(lab)
-        s = QSlider(Qt.Horizontal); s.setRange(lo, hi); s.setValue(val)
-        v = QLabel(f"{val}{suffix}"); v.setObjectName("mono"); v.setFixedWidth(46)
-        s.valueChanged.connect(lambda x: v.setText(f"{x}{suffix}"))
-        row.addWidget(s, 1); row.addWidget(v); layout.addLayout(row); return s
-
-    def _combo(self, layout, label, items, default, fmt, tip=""):
-        box = QWidget(); v = QVBoxLayout(box); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(5)
-        head = QHBoxLayout(); head.setSpacing(6)
-        lab = QLabel(label); lab.setObjectName("fieldlabel"); head.addWidget(lab)
-        if tip:
-            q = QLabel("ⓘ"); q.setObjectName("infotip"); q.setToolTip(tip); head.addWidget(q)
-        head.addStretch(1)
-        v.addLayout(head)
-        c = QComboBox()
-        for it in items:
-            c.addItem(fmt(it) if fmt else it, it)
-        c.setCurrentIndex(default); v.addWidget(c)
-        layout.addWidget(box); return c
-
-    def _segment(self, layout, label, items, default, fmt=None, tip=""):
-        box = QWidget(); v = QVBoxLayout(box); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(5)
-        head = QHBoxLayout(); head.setSpacing(6)
-        lab = QLabel(label); lab.setObjectName("fieldlabel"); head.addWidget(lab)
-        if tip:
-            q = QLabel("ⓘ"); q.setObjectName("infotip"); q.setToolTip(tip); head.addWidget(q)
-        head.addStretch(1)
-        v.addLayout(head)
-        seg = Segmented(items, default, fmt); v.addWidget(seg)
-        layout.addWidget(box); return seg
-
     # --- source loading ---
-    def _set_adding(self, busy):
+    def _add_change(self, delta):
+        self._adding = max(0, self._adding + delta)
+        busy = self._adding > 0
         self.load_btn.setText("Adding…" if busy else "Add URL")
-        for b in (self.load_btn, self.file_btn):
-            b.setEnabled(not busy)
+        self.load_btn.setEnabled(not busy)
+        self.file_btn.setText("Cancel" if busy else "Add file")
         # When the add happens from the EmptyScreen overlay (onboarding / empty
         # queue), the main editor's button above is hidden behind it — mirror the
         # busy state onto the overlay or it looks frozen mid-download.
         if self.empty.isVisible():
             self.empty.set_busy(busy)
 
-    def _set_add_status(self, text):
-        self.status.setText(text)
+    def _set_add_status(self, text, kind=""):
+        self.add_lbl.setText(text); self.add_lbl.setVisible(bool(text))
+        restyle(self.add_lbl, kind=kind)
         if self.empty.isVisible():
-            self.empty.set_status(text)
+            self.empty.set_status(text, kind)
 
     def on_load_url(self):
-        url = self.url_input.text().strip()
+        url = self.url_input.text().strip().strip('"')
         if not url:
             return
-        self._set_adding(True); self._set_add_status("Downloading…")
+        if os.path.isfile(url):  # a path pasted from Explorer
+            self.url_input.clear(); self._probe([(url, "")]); return
+        if " " in url or "." not in url:
+            self._set_add_status(explain_download_error("is not a valid url"), "error"); return
+        self._add_change(1); self._set_add_status("Looking for the video…")
         self.dl = DownloadWorker(url)
         self.dl.progress.connect(self._set_add_status)
-        self.dl.finished_ok.connect(self._add_source)
+        self.dl.finished_ok.connect(self._on_downloaded)
         self.dl.failed.connect(self._dl_failed)
-        self.dl.start()
+        self.dl.cancelled.connect(self._dl_cancelled)
+        self._run(self.dl)
+
+    def _add_file_or_cancel(self):
+        self._cancel_adding() if self._adding else self.on_open_file()
+
+    def _cancel_adding(self):
+        for w in list(self._workers):
+            if isinstance(w, DownloadWorker):
+                w.cancel()
 
     def on_open_file(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Add video", str(Path.home()),
-            "Videos (*.mp4 *.mov *.mkv *.webm *.avi);;All files (*.*)")
+            "Videos (*.mp4 *.mov *.mkv *.webm *.avi *.m4v *.gif);;All files (*.*)")
         if path:
             self._add_source(path)
 
+    def _on_downloaded(self, path, title):
+        self._add_change(-1); self._set_add_status("")
+        self.url_input.clear()
+        self._add_source(path, title)
+
     def _dl_failed(self, msg):
-        self._set_adding(False); self._set_add_status(f"Couldn't add that: {msg}")
         # keep _onboarding armed so a successful retry still starts the tour;
         # the add screen is still showing for the retry.
+        self._add_change(-1); self._set_add_status(msg, "error")
+
+    def _dl_cancelled(self):
+        self._add_change(-1); self._set_add_status("Download cancelled.")
 
     @staticmethod
     def _short(name, n=26):
         return name if len(name) <= n else name[: n - 1] + "…"
 
     def _add_source(self, path, title=""):
-        self._set_adding(False)
-        self.url_input.clear()
-        w, h, dur = probe_dimensions(path)
-        if not w:
-            self.status.setText("Could not read video."); return
-        item = QueueItem(path, w, h, dur)
+        self._probe([(path, title)])
+
+    def _probe(self, files):
+        self._set_add_status("Reading the file…")
+        self.probe = ProbeWorker(files)
+        self.probe.probed.connect(self._on_probed)
+        self._run(self.probe)
+
+    def _on_probed(self, path, title, w, h, dur):
         name = (title or "").strip() or Path(path).name
+        if not w or dur <= 0:
+            if Path(path).suffix.lower() in IMAGE_TYPES:
+                msg = "That's a picture. Add a video first, then use Swap sound or picture."
+            elif not Path(FFPROBE).exists() and not shutil.which(FFPROBE):
+                msg = "FFmpeg isn't installed yet. Open App > Check dependencies to install it."
+            else:
+                msg = f"Can't read {self._short(name, 40)}. It has no picture, or the file is damaged."
+            self._set_add_status(msg, "error")
+            return
+        self._set_add_status("")
+        item = QueueItem(path, w, h, dur)
         if name.lower().startswith("clip.") or not name:   # generic download filename
             name = f"Clip {len(self.queue) + 1}"
         item.name = name
         self.queue.append(item)
-        li = QListWidgetItem(self._short(name)); li.setToolTip(name)  # hover to see full name
+        li = QListWidgetItem(name); li.setToolTip(name)  # hover to see full name
         self.queue_list.addItem(li)
-        self.queue_list.setCurrentRow(len(self.queue) - 1)  # -> _select_row loads it
+        self._refresh_queue_ui()
         self.welcome.hide(); self.empty.hide()  # leave the start screen now that there's a clip
-        self.status.setText(f"Added {self._short(name)}  ·  {len(self.queue)} in queue")
+        if self.deps:
+            self.deps.hide()
+        self.queue_list.setCurrentRow(len(self.queue) - 1)  # -> _select_row loads it
+        self.setFocus()   # shortcuts work at once, without a click first
         if self._onboarding:           # first clip during onboarding — run the guided editing tour
             self._onboarding = False
             QTimer.singleShot(450, self.tour.start)
 
     # --- queue: select / save / restore ---
+    def _refresh_queue_ui(self):
+        n = len(self.queue)
+        self.qhdr.setText(f"Clips  {n}" if n else "Clips")
+        self.remove_btn.setEnabled(n > 0 and not self._exporting)
+        self.export_all_btn.setText("Cancel" if self._exporting else "Export all")
+        self.export_all_btn.setEnabled(n > 0 and not self._single)
+        self.export_btn.setText("Cancel export" if self._single else "Export clip")
+        restyle(self.export_btn, busy=self._single)
+        self.export_btn.setEnabled(n > 0 and not self._exporting)
+
+    def _mark_row(self, i):
+        it, row = self.queue[i], self.queue_list.item(i)
+        row.setText({"ok": "✓  ", "fail": "✕  ", "busy": "…  "}.get(it.status, "") + it.name)
+        row.setToolTip(f"{it.name}\n{it.error}" if it.error else it.name)
+
     def _select_row(self, row):
         if not (0 <= row < len(self.queue)):
             return
@@ -1793,61 +2287,77 @@ class MainWindow(QMainWindow):
         it = self.queue[self.cur]
         it.crop = self.view.crop.crop_px()
         it.ratio = self._current_ratio_name()
+        it.zoom = self.zoom.value()
         it.trim_in, it.trim_out = self.trim_in, self.trim_out
         it.audio_src, it.image_src = self.audio_src, self.image_src
+        it.out_name = self.out_name.text()
 
     def _set_steps_enabled(self, on):
         # everything that needs a loaded clip to mean anything
-        for w in (self.crop_group, self.export_group,
-                  self.aud_file_btn, self.aud_url_btn, self.img_btn, self.clear_ovr_btn,
+        for w in (self.crop_group, self.export_group, self.swap_group, self.out_name,
                   self.play_btn, self.vol, self.scrub):
             w.setEnabled(on)
-        self.export_btn.setEnabled(on)
-        self.trim_lbl.setVisible(on); self.time_lbl.setVisible(on)
+        self.trim_lbl.setVisible(on); self.time_lbl.setVisible(on); self.crop_note.setVisible(on)
 
     def _load_item(self, it):
         self.clip_path = it.path
         self.duration = it.duration
         self.trim_in, self.trim_out = it.trim_in, it.trim_out
         self.audio_src, self.image_src = it.audio_src, it.image_src
+        self.out_name.setText(it.out_name)
         self.view.set_source_size(it.w, it.h)
-        for n, b in self.ratio_btns.items():
-            b.setChecked(n == it.ratio)
-        self.view.crop.apply_ratio(RATIOS.get(it.ratio), self.zoom.value() / 100)
+        self.ratio_btns[it.ratio].setChecked(True)
+        self.zoom.blockSignals(True); self.zoom.setValue(it.zoom); self.zoom.blockSignals(False)
+        self.zoom_lbl.setText(f"{it.zoom}%")
+        self.view.crop.apply_ratio(RATIOS.get(it.ratio), it.zoom / 100)
         if it.crop:
-            x, y, w, h = it.crop
-            self.view.crop.setRect(QRectF(x, y, w, h))
-            self.view.viewport().update()
+            self.view.crop._set(QRectF(*it.crop))
         self._ensure_audio_device()  # rebind to the default sink (first-launch silent-preview guard)
         self.player.setSource(QUrl.fromLocalFile(it.path))
         self.player.play(); self.player.pause()  # show first frame but start paused (no loud autoplay loop)
-        self.play_btn.setEnabled(True)
-        self.scrub.set_position(0.0)
+        self.scrub.set_min_gap(0.1 / it.duration)
+        self.scrub.set_position(self.trim_in / it.duration)
         self._set_steps_enabled(True)   # steps come alive once a clip is loaded
         self._refresh_fades()
         self._update_trim_lbl(); self._update_ovr_lbl()
-        self.status.setText(f"{self._short(it.name)} · {it.w}×{it.h}")
-        self.scrub.set_image("")
-        self.wf = WaveformWorker(it.path, Path(it.path).parent / "wave.png")
-        self.wf.done.connect(self.scrub.set_image)
-        self.wf.start()
+        self._say(f"{it.w} × {it.h} source")
+        self._show_wave(it)
+
+    def _show_wave(self, it):
+        if it.wave is not None:
+            self.scrub.set_wave(it.wave, "This clip has no sound" if it.wave.isNull() else "")
+            return
+        self.scrub.set_wave(None)
+        worker = WaveformWorker(it.path, DOWNLOADS_DIR / f"wave_{uuid.uuid4().hex}.png")
+
+        def ready(png):
+            it.wave = QPixmap(png) if png else QPixmap()
+            if png:
+                Path(png).unlink(missing_ok=True)
+            if 0 <= self.cur < len(self.queue) and self.queue[self.cur] is it:
+                self._show_wave(it)
+        worker.done.connect(ready, Qt.QueuedConnection)
+        worker.ready = ready
+        self._run(worker)
 
     def _remove_item(self):
         row = self.queue_list.currentRow()
-        if row < 0:
+        if row < 0 or self._exporting:
             return
         self.queue.pop(row)
         self.cur = -1
-        self.queue_list.takeItem(row)
+        self.queue_list.blockSignals(True); self.queue_list.takeItem(row); self.queue_list.blockSignals(False)
+        self._refresh_queue_ui()
         if self.queue:
-            self.queue_list.setCurrentRow(min(row, len(self.queue) - 1))
+            new = min(row, len(self.queue) - 1)
+            self.queue_list.blockSignals(True); self.queue_list.setCurrentRow(new); self.queue_list.blockSignals(False)
+            self._select_row(new)
         else:
             self.clip_path = None
             self.player.setSource(QUrl())
-            self.play_btn.setEnabled(False)
-            self.scrub.set_image(""); self.scrub.set_position(0.0)
+            self.scrub.set_wave(None); self.scrub.set_position(0.0)
             self._set_steps_enabled(False)
-            self.status.setText("Queue empty — add a clip.")
+            self._say("")
             self._show_add()  # mid-session: back to the add screen, not the welcome
 
     # --- playback ---
@@ -1891,14 +2401,32 @@ class MainWindow(QMainWindow):
         self.scrub.set_fades(self._fade_secs(self.afade_in) / d, self._fade_secs(self.afade_out) / d,
                              self._fade_secs(self.vfade_in) / d, self._fade_secs(self.vfade_out) / d)
 
+    def _reflect_playback(self, state):
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.play_btn.setIcon(paint_icon("pause" if playing else "play", 18, INK))
+
+    def _seek_frac(self, frac):
+        self.player.setPosition(int(frac * self.duration * 1000))
+        self._sync_swapped_sound(frac * self.duration)
+
+    def _sync_swapped_sound(self, sec):
+        """A swapped sound starts with the trim, as it does in the export."""
+        if self.audio_src:
+            self.aud_player.setPosition(max(0, int((sec - self.trim_in) * 1000)))
+
     def toggle_play(self):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
             if self.audio_src:
                 self.aud_player.pause()
         else:
+            sec = self.player.position() / 1000
+            if sec >= self.trim_out - 0.05 or sec < self.trim_in:
+                sec = self.trim_in
+                self.player.setPosition(int(sec * 1000))
             self.player.play()
             if self.audio_src:
+                self._sync_swapped_sound(sec)
                 self.aud_player.play()
 
     def on_position(self, ms):
@@ -1908,6 +2436,8 @@ class MainWindow(QMainWindow):
                 and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState):
             if sec >= self.trim_out or sec < self.trim_in - 0.05:
                 self.player.setPosition(int(self.trim_in * 1000)); sec = self.trim_in
+                if self.audio_src:
+                    self._sync_swapped_sound(sec); self.aud_player.play()
         self._apply_fade_gain(sec)
         if self.duration:
             self.scrub.set_position(sec / self.duration)
@@ -1918,37 +2448,41 @@ class MainWindow(QMainWindow):
             return
         self.trim_in = in_frac * self.duration
         self.trim_out = out_frac * self.duration
-        self.trim_lbl.setText(
-            f"In {self._fmt(self.trim_in)} · Out {self._fmt(self.trim_out)} · {self._fmt(self.trim_out - self.trim_in)}")
+        self._update_trim_lbl()
 
     def keyPressEvent(self, event):
-        if self.url_input.hasFocus():
+        busy = any(s is not None and s.isVisible() for s in (self.welcome, self.empty, self.deps, self.tour))
+        if busy or not self.queue or isinstance(self.focusWidget(), QLineEdit):
             return super().keyPressEvent(event)
         k = event.key()
         ctrl = event.modifiers() & Qt.ControlModifier
+        shift = event.modifiers() & Qt.ShiftModifier
         pos = self.player.position()
-        if k == Qt.Key_Space:
+        move = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}.get(k)
+        if shift and move:
+            self.view.crop.nudge(move[0] * 0.01, move[1] * 0.01)
+        elif k == Qt.Key_Space:
             self.toggle_play()
         elif k == Qt.Key_I:
             self.set_in()
         elif k == Qt.Key_O:
             self.set_out()
         elif k == Qt.Key_Left:
-            self.player.setPosition(max(0, pos - 1000))
+            self._seek_ms(pos - 1000)
         elif k == Qt.Key_Right:
-            self.player.setPosition(pos + 1000)
+            self._seek_ms(pos + 1000)
         elif k == Qt.Key_Comma:
-            self.player.setPosition(max(0, pos - 100))
+            self._seek_ms(pos - 100)
         elif k == Qt.Key_Period:
-            self.player.setPosition(pos + 100)
+            self._seek_ms(pos + 100)
         elif k == Qt.Key_J:
-            self.player.setPosition(max(0, pos - 5000))
+            self._seek_ms(pos - 5000)
         elif k == Qt.Key_L:
-            self.player.setPosition(pos + 5000)
+            self._seek_ms(pos + 5000)
         elif k == Qt.Key_Home:
-            self.player.setPosition(0)
-        elif k == Qt.Key_End and self.duration:
-            self.player.setPosition(max(0, int(self.duration * 1000) - 60))
+            self._seek_ms(0)
+        elif k == Qt.Key_End:
+            self._seek_ms(self.duration * 1000)
         elif k == Qt.Key_Up:
             self.vol.setValue(min(100, self.vol.value() + 5))
         elif k == Qt.Key_Down:
@@ -1958,15 +2492,20 @@ class MainWindow(QMainWindow):
         elif k == Qt.Key_Minus:
             self.zoom.setValue(max(self.zoom.minimum(), self.zoom.value() - 5))
         elif k == Qt.Key_R:
-            self.set_ratio("Original")
+            self.zoom.setValue(100); self.set_ratio("Original")
         elif k == Qt.Key_E and ctrl:
             self._export_all()
-        elif k == Qt.Key_PageDown and self.queue:
+        elif k == Qt.Key_PageDown:
             self.queue_list.setCurrentRow(min(self.cur + 1, len(self.queue) - 1))
-        elif k == Qt.Key_PageUp and self.queue:
+        elif k == Qt.Key_PageUp:
             self.queue_list.setCurrentRow(max(self.cur - 1, 0))
         else:
             return super().keyPressEvent(event)
+
+    def _seek_ms(self, ms):
+        end = max(0, int(self.duration * 1000) - 60)  # the very end shows no frame
+        self.player.setPosition(int(max(0, min(ms, end))))
+        self._sync_swapped_sound(self.player.position() / 1000)
 
     def on_player_duration(self, ms):
         if ms > 0 and self.duration <= 0:
@@ -1982,44 +2521,74 @@ class MainWindow(QMainWindow):
         return "Original"
 
     def set_ratio(self, name):
-        for n, b in self.ratio_btns.items():
-            b.setChecked(n == name)
-        self.view.crop.apply_ratio(RATIOS[name], self.zoom.value() / 100)
+        self.ratio_btns[name].setChecked(True)
+        crop = self.view.crop
+        crop.apply_ratio(RATIOS[name], self.zoom.value() / 100, crop.rect().center())
+
+    def _on_zoom(self, value):
+        self.zoom_lbl.setText(f"{value}%")
+        self.set_ratio(self._current_ratio_name())
+
+    def _crop_changed(self):
+        self.view.viewport().update()
+        self._update_crop_note()
+
+    def _update_crop_note(self):
+        size = self.res.currentData()
+        x, y, w, h = self.view.crop.crop_px()
+        if self.image_src:
+            text = "The image fills the square, so the crop box is off."
+        elif abs(w / h - 1) < 0.02:
+            text = f"Fills the whole {size} × {size} alert."
+        else:
+            text = f"Fits inside the {size} × {size} alert, with black bars " + \
+                   ("above and below." if w > h else "left and right.")
+        self.crop_note.setText(text)
 
     # --- trim ---
     def set_in(self):
-        self.trim_in = self.player.position() / 1000
+        self.trim_in = min(self.player.position() / 1000, max(0.0, self.duration - 0.1))
         if self.trim_in >= self.trim_out:
             self.trim_out = min(self.duration, self.trim_in + 0.1)
         self._update_trim_lbl()
 
     def set_out(self):
-        self.trim_out = self.player.position() / 1000
+        self.trim_out = max(self.player.position() / 1000, min(0.1, self.duration))
         if self.trim_out <= self.trim_in:
             self.trim_in = max(0.0, self.trim_out - 0.1)
         self._update_trim_lbl()
 
     def _update_trim_lbl(self):
-        self.trim_lbl.setText(
-            f"In {self._fmt(self.trim_in)} · Out {self._fmt(self.trim_out)} · {self._fmt(self.trim_out - self.trim_in)}")
+        def part(label, secs):
+            return f'<span style="color:{MUTED};">{label}</span> {self._fmt(secs)}'
+        self.trim_lbl.setText("&nbsp;&nbsp;&nbsp;".join((
+            part("Start", self.trim_in), part("End", self.trim_out),
+            part("Length", self.trim_out - self.trim_in))))
         if self.duration:
             self.scrub.set_region(self.trim_in / self.duration, self.trim_out / self.duration)
 
     # --- overrides ---
     def _update_ovr_lbl(self):
-        a = self._short(Path(self.audio_src).name) if self.audio_src else "clip"
-        v = self._short(Path(self.image_src).name) if self.image_src else "video"
-        self.ovr_lbl.setText(f"Audio: {a}  ·  Visual: {v}")
+        swapped = []
+        if self.audio_src:
+            swapped.append(f"Sound: {self._short(Path(self.audio_src).name)}")
+        if self.image_src:
+            swapped.append(f"Picture: {self._short(Path(self.image_src).name)}")
+        self.ovr_lbl.setText("\n".join(swapped) or "Using the clip's own sound and picture.")
+        self.clear_ovr_btn.setVisible(bool(swapped))
         self._reflect_overrides()
 
     def _reflect_overrides(self):
         """Make the preview show what export will use: still image instead of
         video, and the swapped audio instead of the clip's own."""
         self.view.show_image(self.image_src)  # None reverts to the video
+        self.crop_group.setEnabled(not self.image_src)
+        self._update_crop_note()
         if self.audio_src:
             self.audio.setMuted(True)
             self.aud_player.setSource(QUrl.fromLocalFile(self.audio_src))
             if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self._sync_swapped_sound(self.player.position() / 1000)
                 self.aud_player.play()
         else:
             self.audio.setMuted(False)
@@ -2030,218 +2599,295 @@ class MainWindow(QMainWindow):
             self, "Choose audio", str(Path.home()),
             "Audio/Video (*.mp3 *.wav *.aac *.m4a *.flac *.ogg *.opus *.mp4 *.mov *.mkv);;All files (*.*)")
         if path:
+            if not probe_media_file(path)["has_audio"]:
+                self._say("That file has no sound. Pick another one.", "error"); return
             self.audio_src = path; self._update_ovr_lbl()
 
     def on_audio_url(self):
         from PySide6.QtWidgets import QInputDialog
-        url, ok = QInputDialog.getText(self, "Audio URL", "Paste an audio/video URL:")
+        url, ok = QInputDialog.getText(self, "Swap sound", "Paste a link to take the sound from:")
         if ok and url.strip():
-            self.status.setText("Downloading audio…")
+            self._say("Getting the sound…")
+            item = self.queue[self.cur]
+            self.aud_url_btn.setEnabled(False)
             self.aud_worker = AudioWorker(url.strip())
-            self.aud_worker.done.connect(self._audio_ready)
-            self.aud_worker.failed.connect(lambda m: self.status.setText(f"Audio failed: {m}"))
-            self.aud_worker.start()
+            self.aud_worker.done.connect(lambda path: self._audio_ready(path, item))
+            self.aud_worker.failed.connect(self._audio_failed)
+            self._run(self.aud_worker)
 
-    def _audio_ready(self, path):
-        self.audio_src = path; self._update_ovr_lbl()
-        self.status.setText("Separate audio ready.")
+    def _audio_ready(self, path, item):
+        """The user may have moved to another clip while the sound was loading."""
+        self.aud_url_btn.setEnabled(True)
+        item.audio_src = path
+        if self.queue and self.queue[self.cur] is item:
+            self.audio_src = path; self._update_ovr_lbl()
+        self._say("The new sound is in.", "ok")
+
+    def _audio_failed(self, msg):
+        self.aud_url_btn.setEnabled(True)
+        self._say(msg, "error")
 
     def on_image_file(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Choose image", str(Path.home()),
             "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif);;All files (*.*)")
         if path:
+            if QPixmap(path).isNull():
+                self._say("Can't read that image. Try a PNG or JPG.", "error"); return
             self.image_src = path; self._update_ovr_lbl()
-            self.status.setText("Static image will be used as the visual on export.")
 
     def on_clear_overrides(self):
         self.audio_src = None; self.image_src = None; self._update_ovr_lbl()
 
     # --- export ---
+    def _out_path(self, it, out_dir):
+        stem = safe_output_stem(it.out_name)
+        if not stem:
+            title = safe_output_stem(re.sub(r"[/\\]", " ", it.name))[:24].strip()
+            return out_dir / f"alert_{title}_{uuid.uuid4().hex[:6]}.mp4"
+        out, n = out_dir / f"{stem}.mp4", 2
+        while out.exists():  # don't clobber an existing file with the same name
+            out, n = out_dir / f"{stem} ({n}).mp4", n + 1
+        return out
+
+    def _export_worker(self, it, out_dir):
+        crop = it.crop if it.crop else (0, 0, it.w - it.w % 2, it.h - it.h % 2)
+        trim = (it.trim_in, it.trim_out if it.trim_out > it.trim_in else it.duration)
+        return ExportWorker(it.path, str(self._out_path(it, out_dir)), crop, trim,
+                            int(self.res.currentData()), int(self.preset.currentData()),
+                            (self.normalize.currentData() == "on"),
+                            int(self.buffer.currentData()), it.audio_src, it.image_src,
+                            self._fade_secs(self.afade_in), self._fade_secs(self.afade_out),
+                            self._fade_secs(self.vfade_in), self._fade_secs(self.vfade_out))
+
     def on_export(self):
-        if not self.clip_path:
+        if self._single:
+            self.ex.cancel(); return
+        if not self.clip_path or self._exporting:
             return
-        out_dir = get_output_dir(); out_dir.mkdir(parents=True, exist_ok=True)
-        stem = safe_output_stem(self.out_name.text())
-        if stem:
-            out = out_dir / f"{stem}.mp4"
-            if out.exists():  # don't clobber an existing file with the same name
-                out = out_dir / f"{stem}_{uuid.uuid4().hex[:6]}.mp4"
-        else:
-            out = out_dir / f"alert_{uuid.uuid4().hex[:8]}.mp4"
-        crop = self.view.crop.crop_px()
-        trim = (self.trim_in, self.trim_out if self.trim_out > self.trim_in else self.duration)
-        out_size = int(self.res.currentData())
-        crf = int(self.preset.currentData())
-        self.export_btn.setEnabled(False); self.bar.setValue(0); self.bar.show()
-        self.status.setText("Exporting…")
-        self.ex = ExportWorker(self.clip_path, str(out), crop, trim, out_size, crf,
-                               (self.normalize.currentData() == "on"),
-                               int(self.buffer.currentData()), self.audio_src, self.image_src,
-                               self._fade_secs(self.afade_in), self._fade_secs(self.afade_out),
-                               self._fade_secs(self.vfade_in), self._fade_secs(self.vfade_out))
-        self.ex.progress.connect(self.bar.setValue)
+        self._save_live()
+        out_dir = self._output_dir()
+        if out_dir is None:
+            return
+        self.player.pause(); self.aud_player.pause()
+        self.ex = self._export_worker(self.queue[self.cur], out_dir)
+        self.ex.progress.connect(self._export_progress)
         self.ex.finished_ok.connect(self._exported)
-        self.ex.failed.connect(self._export_failed)
-        self.ex.start()
+        self.ex.failed.connect(lambda msg: self._export_over(msg, "error"))
+        self.ex.cancelled.connect(lambda: self._export_over("Export cancelled. Nothing was saved."))
+        self._single = True
+        self.bar.setValue(0); self.bar.show()
+        self._say("Exporting…")
+        self._run(self.ex)
+        self._refresh_queue_ui()
+
+    def _export_progress(self, pct):
+        self.bar.setValue(pct)
+        self._say(f"Exporting… {pct}%")
 
     def _exported(self, path):
-        self.export_btn.setEnabled(True); self.bar.hide()
-        self.status.setText(f"Saved: {path}")
+        self._last_output = path
+        self._export_over(f"Saved {Path(path).name}", "ok")
+        self.reveal_btn.show()
 
-    def _export_failed(self, msg):
-        self.export_btn.setEnabled(True); self.bar.hide()
-        self.status.setText(f"Export failed: {msg}")
+    def _export_over(self, text, kind=""):
+        self._single = False
+        self.bar.hide()
+        self._refresh_queue_ui()
+        self._say(text, kind)
 
     # --- export all (batch) ---
     def _export_all(self):
-        if self._exporting or not self.queue:
+        if self._exporting:
+            self._eq = []
+            self._batch_worker.cancel(); return
+        if not self.queue or self._single:
             return
         self._save_live()
-        self.player.stop()  # release the current file + stop contention during batch
+        if self._output_dir() is None:
+            return
+        self.player.pause(); self.aud_player.pause()
         self._exporting = True
         self._eq = list(range(len(self.queue)))
         self._eq_total = len(self._eq)
         self._eq_done = 0
-        self._batch_workers = []  # retain refs so finishing QThreads aren't GC'd mid-run
-        self.export_all_btn.setEnabled(False); self.qbar.setValue(0); self.qbar.show()
+        for i, it in enumerate(self.queue):
+            it.status = it.error = ""; self._mark_row(i)
+        self.qbar.setValue(0); self.qbar.show()
+        self._refresh_queue_ui()
         self._export_next()
 
     def _export_next(self):
-        if not self._eq:
-            self._exporting = False
-            self.export_all_btn.setEnabled(True); self.qbar.hide()
-            ok = sum(1 for it in self.queue if it.status == "ok")
-            out_dir = get_output_dir()
-            self.status.setText(f"Batch done: {ok}/{len(self.queue)} exported to {out_dir}")
-            if ok and hasattr(os, "startfile"):  # reveal the exports (Explorer focuses an existing window)
-                try:
-                    os.startfile(str(out_dir))
-                except OSError:
-                    pass
-            return
+        out_dir = self._output_dir() if self._eq else None
+        if out_dir is None:
+            self._batch_finished(); return
         idx = self._eq.pop(0)
         it = self.queue[idx]
-        self.queue_list.item(idx).setText("⏳ " + it.name)
-        out_dir = get_output_dir(); out_dir.mkdir(parents=True, exist_ok=True)
-        out = out_dir / f"alert_{Path(it.name).stem[:20]}_{uuid.uuid4().hex[:6]}.mp4"
-        crop = it.crop if it.crop else (0, 0, it.w - it.w % 2, it.h - it.h % 2)
-        trim = (it.trim_in, it.trim_out if it.trim_out > it.trim_in else it.duration)
-        worker = ExportWorker(it.path, str(out), crop, trim,
-                              int(self.res.currentData()), int(self.preset.currentData()),
-                              (self.normalize.currentData() == "on"),
-                              int(self.buffer.currentData()), it.audio_src, it.image_src,
-                              self._fade_secs(self.afade_in), self._fade_secs(self.afade_out),
-                              self._fade_secs(self.vfade_in), self._fade_secs(self.vfade_out))
-        self._batch_workers.append(worker)  # keep a reference for the whole batch
+        it.status = "busy"; self._mark_row(idx)
+        self._say(f"Exporting {self._eq_done + 1} of {self._eq_total}: {self._short(it.name, 40)}")
+        self._batch_worker = worker = self._export_worker(it, out_dir)
         worker.progress.connect(self._eq_progress)
-        worker.finished_ok.connect(lambda p, i=idx: self._eq_item_done(i, True))
-        worker.failed.connect(lambda m, i=idx: self._eq_item_done(i, False))
-        worker.start()
+        worker.finished_ok.connect(lambda p, i=idx: self._eq_item_done(i, "ok"))
+        worker.failed.connect(lambda m, i=idx: self._eq_item_done(i, "fail", m))
+        worker.cancelled.connect(lambda i=idx: self._eq_item_done(i, ""))
+        self._run(worker)
 
     def _eq_progress(self, pct):
         overall = int((self._eq_done + pct / 100) / max(1, self._eq_total) * 100)
         self.qbar.setValue(min(99, overall))
 
-    def _eq_item_done(self, idx, ok):
+    def _eq_item_done(self, idx, status, error=""):
         it = self.queue[idx]
-        it.status = "ok" if ok else "fail"
-        self.queue_list.item(idx).setText(("✓ " if ok else "✗ ") + it.name)
+        it.status, it.error = status, error
+        self._mark_row(idx)
         self._eq_done += 1
         self._export_next()
 
+    def _batch_finished(self):
+        self._exporting = False
+        self.qbar.hide()
+        self._refresh_queue_ui()
+        batch = self.queue[:self._eq_total]
+        ok = sum(it.status == "ok" for it in batch)
+        failed = [it for it in batch if it.status == "fail"]
+        if failed:
+            self._say(f"Saved {ok} of {self._eq_total}. {self._short(failed[0].name, 30)}: {failed[0].error}", "error")
+        elif ok < self._eq_total:
+            self._say(f"Stopped. Saved {ok} of {self._eq_total}.")
+        else:
+            self._say(f"Saved all {ok} clips." if ok > 1 else "Saved the clip.", "ok")
+        if ok and hasattr(os, "startfile"):  # reveal the exports (Explorer focuses an existing window)
+            try:
+                os.startfile(str(get_output_dir()))
+            except OSError:
+                pass
+
     @staticmethod
     def _fmt(secs):
-        secs = max(0, secs)
-        return f"{int(secs // 60)}:{int(secs % 60):02d}"
+        tenths = round(max(0, secs) * 10)
+        return f"{tenths // 600}:{tenths % 600 // 10:02d}.{tenths % 10}"
 
 
 QSS = f"""
-QMainWindow {{ background: #0f1014; }}
-QWidget {{ color: #e6e9ef; font-family: 'Segoe UI', sans-serif; font-size: 13px; }}
+QMainWindow, QDialog, QMessageBox {{ background: {BG}; }}
+QWidget {{ color: {TEXT}; font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; font-size: 13px; }}
 QLabel {{ background: transparent; }}
-#panel {{ background: #15171d; }}
-#panelScroll {{ background: #15171d; border-left: 1px solid #23262f; }}
-#qpanel {{ background: #15171d; border-right: 1px solid #23262f; }}
-#qcollapse {{ background: transparent; border: none; color: #9aa0ad; font-size: 16px; padding: 0; border-radius: 5px; }}
-#qcollapse:hover {{ background: #2a2f3c; color: {ACCENT}; }}
+QWidget:disabled {{ color: {DIM}; }}
+
+#side, #panel, #panelScroll, #qpanel {{ background: {PANEL}; }}
+#side {{ border-left: 1px solid {LINE}; }}
+#qpanel {{ border-right: 1px solid {LINE}; }}
+#foot {{ background: {PANEL}; border-top: 1px solid {LINE}; }}
+#rule {{ background: {LINE}; margin: 0; }}
+
+#step {{ font-size: 15px; font-weight: 600; padding: 2px 4px 2px 0; }}
+#section {{ font-size: 13px; font-weight: 600; }}
+#fieldlabel {{ color: {MUTED}; }}
+#muted {{ color: {MUTED}; font-size: 12px; }}
+#mono {{ font-family: 'Cascadia Mono', Consolas, monospace; font-size: 12px; }}
+#statusline {{ color: {MUTED}; font-size: 12px; }}
+#statusline[kind="ok"], #emptyStatus[kind="ok"] {{ color: {GOOD}; }}
+#statusline[kind="error"], #emptyStatus[kind="error"] {{ color: {BAD}; }}
+
+QPushButton {{ background: {RAISED}; border: 1px solid {LINE}; border-radius: 8px; padding: 7px 14px; }}
+QPushButton:hover {{ background: {HOVER}; }}
+QPushButton:pressed {{ background: {WELL}; }}
+QPushButton:focus {{ border-color: {TEXT}; }}
+QPushButton:disabled {{ color: {DIM}; background: {PANEL}; }}
+QPushButton#small {{ padding: 5px 10px; }}
+QPushButton#icon {{ padding: 6px; min-width: 20px; }}
+QPushButton#play {{ background: {ACCENT}; border-color: {ACCENT}; padding: 6px; min-width: 32px; }}
+QPushButton#play:hover {{ background: {ACCENT_HI}; }}
+QPushButton#play:focus {{ border: 2px solid {TEXT}; padding: 5px; }}
+QPushButton#play:disabled {{ background: {RAISED}; border-color: {LINE}; }}
+QPushButton#primary {{ background: {ACCENT}; color: {INK}; border: 2px solid {ACCENT}; font-size: 15px; font-weight: 700; padding: 9px 14px; }}
+QPushButton#primary:hover {{ background: {ACCENT_HI}; border-color: {ACCENT_HI}; }}
+QPushButton#primary:pressed {{ background: {ACCENT_LO}; border-color: {ACCENT_LO}; }}
+QPushButton#primary:focus {{ border-color: {TEXT}; }}
+QPushButton#primary:disabled {{ background: {RAISED}; border-color: {RAISED}; color: {DIM}; }}
+QPushButton#primary[busy="true"] {{ background: {RAISED}; border-color: {ACCENT}; color: {TEXT}; }}
+QPushButton#link {{ background: transparent; border: 1px solid transparent; color: {ACCENT}; padding: 2px 4px; }}
+QPushButton#link:hover {{ color: {ACCENT_HI}; }}
+QPushButton#link:focus {{ border-color: {TEXT}; }}
+QPushButton#chip {{ padding: 6px 4px; }}
+QPushButton#chip:checked {{ background: {PICKED}; border-color: {ACCENT}; color: {ACCENT}; font-weight: 600; }}
+QPushButton#chip:checked:focus {{ border: 2px solid {TEXT}; padding: 5px 3px; }}
+QPushButton#chip:checked:disabled {{ border-color: {LINE}; color: {DIM}; background: {PANEL}; }}
+#segbox {{ background: {WELL}; border: 1px solid {LINE}; border-radius: 8px; }}
+QPushButton#seg {{ background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px 2px; font-size: 12px; color: {MUTED}; }}
+QPushButton#seg:hover {{ color: {TEXT}; }}
+QPushButton#seg:checked {{ background: {PICKED}; color: {ACCENT}; font-weight: 600; }}
+QPushButton#seg:checked:focus {{ border-color: {TEXT}; }}
+QPushButton#seg:disabled {{ color: {DIM}; }}
+QPushButton#seg:checked:disabled {{ background: {RAISED}; color: {DIM}; }}
+
+QLineEdit {{ background: {WELL}; border: 1px solid {LINE}; border-radius: 8px; padding: 7px 10px; selection-background-color: {ACCENT}; selection-color: {INK}; }}
+QLineEdit:focus {{ border-color: {ACCENT}; }}
+QListWidget {{ background: transparent; border: 1px solid transparent; border-radius: 8px; outline: none; }}
+QListWidget:focus {{ border-color: {TEXT}; }}
+QListWidget::item {{ padding: 8px; border-radius: 6px; margin-bottom: 2px; border-left: 3px solid transparent; }}
+QListWidget::item:hover {{ background: {RAISED}; }}
+QListWidget::item:selected {{ background: {PICKED}; color: {TEXT}; border-left: 3px solid {ACCENT}; }}
+QProgressBar {{ background: {WELL}; border: none; border-radius: 3px; max-height: 6px; min-height: 6px; }}
+QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
+QSlider {{ min-height: 20px; }}
+QSlider::groove:horizontal {{ height: 4px; background: {LINE}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {MUTED}; border-radius: 2px; }}
+QSlider::sub-page:horizontal:disabled {{ background: {LINE}; }}
+QSlider::handle:horizontal {{ background: {TEXT}; border: 2px solid {TEXT}; width: 11px; height: 11px; margin: -6px 0; border-radius: 7px; }}
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus {{ background: {ACCENT}; }}
+QSlider::handle:horizontal:disabled {{ background: {DIM}; border-color: {DIM}; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: #353b48; border-radius: 5px; min-height: 30px; }}
-QScrollBar::handle:vertical:hover {{ background: {ACCENT}; }}
+QScrollBar::handle:vertical {{ background: {HOVER}; border-radius: 3px; min-height: 30px; }}
+QScrollBar::handle:vertical:hover {{ background: {DIM}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-#preview {{ background: #000; border: none; }}
-#section {{ color: #aeb4c0; font-size: 11px; font-weight: 700; letter-spacing: 1.4px; }}
-#fieldlabel {{ color: #9aa0ad; font-size: 12px; }}
-#infotip {{ color: #6b7280; font-size: 12px; }}
-#statusline {{ color: #c7ccd6; font-size: 12px; }}
-#drophint {{ background: rgba(13,14,18,0.92); border: 3px dashed {ACCENT}; border-radius: 16px; color: {ACCENT}; font-size: 22px; font-weight: 700; }}
-#emptyWordmark {{ font-size: 30px; font-weight: 900; color: #EEF4FA; letter-spacing: -0.5px; }}
-#emptyTitle {{ font-size: 30px; font-weight: 800; color: #ffffff; letter-spacing: -0.5px; }}
-#emptySub {{ color: #9fb0c6; font-size: 15px; line-height: 1.5; }}
-#emptyStatus {{ color: #FFB547; font-size: 13px; }}
-#emptyInput {{ background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.16); border-radius: 12px; padding: 0 16px; font-size: 14px; color: #EEF4FA; }}
-#emptyInput:focus {{ border-color: #FFB547; }}
-#ctaAmber {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FFC468, stop:1 #FFB547); color: #0D1521; border: none; border-radius: 26px; font-size: 16px; font-weight: 800; padding: 0 30px; }}
-#ctaAmber:hover {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FFD080, stop:1 #FFC153); }}
-#ctaAmber:pressed {{ background: #F0A838; }}
-#ctaAmber:disabled {{ background: #6b5a37; color: #b9a37a; }}
-#ctaGhost {{ background: rgba(255,255,255,0.07); color: #DCE4F0; border: 1px solid rgba(255,255,255,0.20); border-radius: 24px; font-size: 14px; font-weight: 600; padding: 0 24px; }}
-#ctaGhost:hover {{ border-color: rgba(255,255,255,0.40); background: rgba(255,255,255,0.12); }}
-#skipLink {{ background: transparent; border: none; color: #9fb0c6; font-size: 14px; padding: 4px; }}
-#skipLink:hover {{ color: #EEF4FA; }}
-QToolTip {{ background: #1a1d25; color: #e6e9ef; border: 1px solid #2c313c; padding: 6px 8px; border-radius: 6px; }}
-#muted {{ color: #868c98; font-size: 12px; }}
-#mono {{ font-family: Consolas, monospace; color: #c7ccd6; }}
-#stepbadge {{ background: {ACCENT}; color: #0f1014; font-weight: 800; font-size: 12px; border-radius: 11px; }}
-QLineEdit, QComboBox {{ background: #0f1014; border: 1px solid #2a2d36; border-radius: 8px; padding: 9px 12px; color: #e6e9ef; }}
-QLineEdit:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
-QComboBox::drop-down {{ border: none; width: 22px; }}
-QComboBox QAbstractItemView {{ background: #1a1d25; border: 1px solid #2a2f3a; selection-background-color: {ACCENT}; selection-color: #0f1014; outline: none; }}
-QPushButton {{ background: #232732; border: 1px solid #353b48; border-radius: 8px; padding: 9px 14px; min-height: 18px; color: #dfe3ea; }}
-QPushButton:hover {{ border-color: {ACCENT}; background: #2a2f3c; }}
-QPushButton:pressed {{ background: #1b1f27; }}
-QPushButton:disabled {{ color: #5a5f6b; background: #1a1d24; border-color: #262a32; }}
-QPushButton#primary:pressed {{ background: #4f7fb8; }}
-QPushButton#chip {{ padding: 9px 6px; min-height: 20px; }}
-QPushButton#chip:checked {{ background: {ACCENT}; color: #0f1014; border-color: {ACCENT}; font-weight: 700; }}
-QPushButton#seg {{ padding: 9px 4px; min-height: 18px; font-size: 12px; }}
-QPushButton#seg:checked {{ background: {ACCENT}; color: #0f1014; border-color: {ACCENT}; font-weight: 700; }}
-QPushButton#primary {{ background: {ACCENT}; color: #0f1014; font-weight: 700; border: none; padding: 12px; font-size: 14px; }}
-QPushButton#primary:hover {{ background: #79a6db; }}
-QPushButton#primary:disabled {{ background: #2b3340; color: #6b7280; }}
-QListWidget {{ background: #0f1014; border: 1px solid #2a2d36; border-radius: 8px; padding: 6px; }}
-QListWidget::item {{ padding: 9px 8px; border-radius: 6px; margin-bottom: 2px; color: #dfe3ea; }}
-QListWidget::item:selected {{ background: {ACCENT}; color: #0f1014; }}
-QProgressBar {{ background: #0f1014; border: none; border-radius: 5px; height: 8px; text-align: center; }}
-QProgressBar::chunk {{ background: {ACCENT}; border-radius: 5px; }}
-QSlider::groove:horizontal {{ height: 4px; background: #2a2d36; border-radius: 2px; }}
-QSlider::handle:horizontal {{ background: {ACCENT}; width: 15px; height: 15px; margin: -6px 0; border-radius: 7px; }}
-QSlider::handle:horizontal:hover {{ background: #79a6db; }}
-QCheckBox {{ background: transparent; color: #c7ccd6; spacing: 8px; }}
-QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #353b48; border-radius: 4px; background: #0f1014; }}
-QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
-QMenuBar {{ background: #15171d; color: #c7ccd6; }}
-QMenuBar::item {{ padding: 6px 12px; }}
-QMenuBar::item:selected {{ background: {ACCENT}; color: #0f1014; }}
-QMenu {{ background: #1a1d25; border: 1px solid #2a2f3a; padding: 4px; }}
-QMenu::item {{ padding: 7px 22px; border-radius: 4px; }}
-QMenu::item:selected {{ background: {ACCENT}; color: #0f1014; }}
-#welcomeBackdrop {{ background: rgba(8,9,12,0.90); }}
-#welcomeCard {{ background: #15171d; border: 1px solid #2c313c; border-radius: 18px; }}
-#welcomeBadge {{ background: {ACCENT}; color: #0f1014; font-size: 46px; font-weight: 800; border-radius: 42px; }}
-#welcomeTitle {{ font-size: 27px; font-weight: 800; color: #ffffff; }}
-#welcomeSub {{ color: #c7ccd6; font-size: 14px; }}
-#depsStatus {{ color: #c7ccd6; font-size: 14px; font-family: Consolas, monospace; }}
-#depsSources {{ color: #9aa0ab; font-size: 12px; }}
-#depsSources a {{ color: {ACCENT}; }}
-#wave {{ background: #0f1014; border-radius: 8px; }}
-#tourScrim {{ background: transparent; }}
-#tourCard {{ background: #1a1d25; border: 1px solid #2c313c; border-radius: 12px; }}
-#tourCounter {{ color: {ACCENT}; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; }}
-#tourTitle {{ color: #ffffff; font-size: 17px; font-weight: 800; }}
-#tourBody {{ color: #c7ccd6; font-size: 13px; }}
+QToolTip {{ background: {RAISED}; color: {TEXT}; border: 1px solid {LINE}; padding: 5px 7px; }}
+QMenuBar {{ background: {PANEL}; color: {MUTED}; border-bottom: 1px solid {LINE}; }}
+QMenuBar::item {{ padding: 5px 12px; background: transparent; }}
+QMenuBar::item:selected {{ background: {RAISED}; color: {TEXT}; }}
+QMenu {{ background: {RAISED}; border: 1px solid {LINE}; padding: 4px; }}
+QMenu::item {{ padding: 7px 26px 7px 22px; border-radius: 4px; }}
+QMenu::item:selected {{ background: {PICKED}; color: {ACCENT}; }}
+QMenu::separator {{ height: 1px; background: {LINE}; margin: 4px 8px; }}
+
+#drophint {{ background: rgba(13,21,33,0.93); border: 3px dashed {ACCENT}; border-radius: 16px; color: {ACCENT}; font-size: 22px; font-weight: 700; }}
+#emptyWordmark {{ font-size: 28px; font-weight: 800; }}
+#emptyTitle {{ font-family: 'Segoe UI Variable Display', 'Segoe UI', sans-serif; font-size: 30px; font-weight: 700; }}
+#emptySub {{ color: {MUTED}; font-size: 15px; }}
+#emptyStatus {{ color: {MUTED}; font-size: 13px; }}
+#emptyInput {{ background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.18); border-radius: 12px; padding: 13px 16px; font-size: 14px; }}
+#emptyInput:focus {{ border-color: {ACCENT}; }}
+QPushButton#ctaAmber {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FFC468, stop:1 {ACCENT}); color: {INK}; border: 2px solid {ACCENT}; border-radius: 23px; min-height: 42px; max-height: 42px; font-size: 16px; font-weight: 700; padding: 0 28px; }}
+QPushButton#ctaAmber:hover {{ background: {ACCENT_HI}; border-color: {ACCENT_HI}; }}
+QPushButton#ctaAmber:pressed {{ background: {ACCENT_LO}; border-color: {ACCENT_LO}; }}
+QPushButton#ctaAmber:focus {{ border-color: {TEXT}; }}
+QPushButton#ctaAmber:disabled {{ background: #6B5A37; border-color: #6B5A37; color: #E4CFA2; }}
+QPushButton#ctaGhost {{ background: rgba(255,255,255,0.07); border: 2px solid rgba(255,255,255,0.18); border-radius: 23px; min-height: 42px; max-height: 42px; font-size: 15px; font-weight: 600; padding: 0 24px; }}
+QPushButton#ctaGhost:hover {{ background: rgba(255,255,255,0.13); }}
+QPushButton#ctaGhost:focus {{ border-color: {TEXT}; }}
+QPushButton#skipLink {{ background: transparent; border: 1px solid transparent; color: {MUTED}; font-size: 14px; padding: 4px 12px; }}
+QPushButton#skipLink:hover {{ color: {TEXT}; }}
+QPushButton#skipLink:focus {{ border-color: {TEXT}; }}
+#welcomeCard {{ background: {PANEL}; border: 1px solid {LINE}; border-radius: 16px; }}
+#welcomeTitle {{ font-family: 'Segoe UI Variable Display', 'Segoe UI', sans-serif; font-size: 25px; font-weight: 700; }}
+#welcomeSub {{ color: {MUTED}; font-size: 14px; }}
+#depsRows {{ background: {WELL}; border-radius: 10px; }}
+#depsMark {{ color: {DIM}; font-weight: 700; }}
+#depsMark[ok="true"] {{ color: {GOOD}; }}
+#tourCard {{ background: {RAISED}; border: 1px solid {LINE}; border-radius: 12px; }}
+#tourCounter {{ color: {ACCENT}; font-size: 12px; font-weight: 600; }}
+#tourTitle {{ font-size: 17px; font-weight: 700; }}
+#tourBody {{ color: {MUTED}; }}
 """
+
+
+def prepare_app(app):
+    """Same look on every PC: Fusion draws all of it, so a light Windows theme can't
+    put pale text on a white dialog, and the title bar follows the dark window."""
+    app.setStyle("Fusion")
+    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    app.setStyleSheet(QSS)
 
 
 def run_selftest(video_path, result_path):
@@ -2434,7 +3080,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Alert! Alert!")
     app.setApplicationDisplayName("Alert! Alert!")  # consistent name for capture/audio tools
-    app.setStyleSheet(QSS)
+    prepare_app(app)
     # Optional log terminal alongside the app (off by default).
     from PySide6.QtCore import QSettings
     if QSettings("deutschmark", "AlertAlert").value("show_console", False, type=bool) \
@@ -2444,7 +3090,10 @@ def main():
         return 0
     win = MainWindow()
     win.show()
-    return app.exec()
+    code = app.exec()
+    if any(w.isRunning() for w in win._workers):
+        os._exit(code)  # a stuck network call must not keep the closed app alive
+    return code
 
 
 if __name__ == "__main__":
