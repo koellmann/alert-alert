@@ -5,6 +5,7 @@ lived in both ``app.py`` (audio) and ``alert.py`` (video).
 """
 
 from typing import Callable, List, Literal, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 
 # ── Stderr classification ──────────────────────────────────────────
@@ -49,6 +50,71 @@ def summarize_ytdlp_error(stderr_text: str) -> str:
     return lines[-1] if lines else "Download failed"
 
 
+def is_final_ytdlp_error(stderr_text: str) -> bool:
+    """True when another yt-dlp profile cannot change the outcome, so the retry
+    loop should stop instead of making the user wait through every profile."""
+    s = (stderr_text or "").lower()
+    markers = [
+        "is not a valid url",
+        "unsupported url",
+        "failed to resolve",
+        "getaddrinfo failed",
+        "this video is unavailable",
+        "private video",
+        "video has been removed",
+        "account associated with this video has been terminated",
+        "members-only",
+        "no space left on device",
+        "error: stopped responding",
+    ]
+    return any(m in s for m in markers)
+
+
+_SITE_NAMES = {
+    "youtube": "YouTube", "youtu.be": "YouTube", "tiktok": "TikTok",
+    "instagram": "Instagram", "facebook": "Facebook", "fb.watch": "Facebook",
+    "twitch": "Twitch", "twitter": "X", "x.com": "X",
+}
+
+
+def explain_download_error(stderr_text: str, url: str = "") -> str:
+    """Turn yt-dlp output into one or two plain sentences that say what to do."""
+    s = (stderr_text or "").lower()
+    host = (urlparse(url if "://" in url else f"https://{url}").hostname or "") if url else ""
+    site = next((name for key, name in _SITE_NAMES.items() if key in host), host.removeprefix("www."))
+    site_or = site or "The site"
+
+    def has(*markers):
+        return any(m in s for m in markers)
+
+    if has("was not found. open"):
+        return "yt-dlp isn't installed yet. Open App > Check dependencies to install it."
+    if has("no space left on device"):
+        return "The disk is full. Free some space, then try again."
+    if has("is not a valid url"):
+        return "That doesn't look like a video link. Copy the full link from your browser and paste it here."
+    if has("unsupported url", "no video could be found", "there is no video in this post"):
+        return "There's no video at that link. Paste the link of the video itself."
+    if looks_like_network_issue(s):
+        return f"Couldn't reach {site or 'that site'}. Check the link and your internet connection, then try again."
+    if looks_like_age_restricted_issue(s):
+        return (f"{site_or} only shows this video to signed-in adults, so it can't be downloaded here. "
+                "Save the video yourself, then use Add file.")
+    if has("private video", "this video is private"):
+        return "That video is private."
+    if has("login required", "log in", "sign in", "cookies", "registered users", "members-only"):
+        return (f"{site_or} asks for a sign-in to show this video, so it can't be downloaded here. "
+                "Save the video yourself, then use Add file.")
+    if has("video is unavailable", "video unavailable", "has been removed", "no longer available",
+           "content is not available", "content isn't available", "not available in your",
+           "http error 404", "terminated"):
+        return "That video isn't available. It may be deleted, private or blocked in your country."
+    if has("stopped responding"):
+        return f"{site_or} stopped responding. Try again in a minute."
+    return (f"{site_or} didn't hand over the video. Use App > Update yt-dlp, then try again. "
+            "If it still fails, save the video yourself and use Add file.")
+
+
 def looks_like_youtube_challenge_issue(stderr_text: str) -> bool:
     s = (stderr_text or "").lower()
     markers = [
@@ -83,6 +149,7 @@ def looks_like_age_restricted_issue(stderr_text: str) -> bool:
 # profile names in the job stage string) so they MUST stay byte-identical to
 # what was previously hardcoded in app.py / alert.py.
 _AUDIO_NAMES = {
+    "default": "default",
     "web": "web client",
     "android": "android client",
     "mweb": "mweb client",
@@ -94,6 +161,7 @@ _AUDIO_NAMES = {
 }
 
 _VIDEO_NAMES = {
+    "default": "default",
     "web": "web progressive",
     "android": "android progressive",
     "mweb": "mweb progressive",
@@ -136,11 +204,12 @@ def build_ytdlp_profiles(
         # bare `bv*+ba/b` tail still lets odd sources download.
         vp9_opus = "bv*[vcodec~='^(vp0?9|av01)']+ba[acodec=opus]/bv*+ba/b"
         progressive_format = vp9_opus
-        sort = "res,vcodec:vp9,acodec:opus,ext:webm"
+        # Exports are at most 1080 px, so 1440p/4K sources only cost download time.
+        sort = "res:1080,vcodec:vp9,acodec:opus,ext:webm"
         adaptive_merge_format = vp9_opus
         compat_format = adaptive_merge_format
         fallback_standard_format = "bv*+ba/b"
-        fallback_standard_sort = "res"
+        fallback_standard_sort = "res:1080"
         fallback_compat_format = "b/bv*+ba"
     else:
         raise ValueError(f"unknown media_kind: {media_kind!r}")
@@ -153,7 +222,15 @@ def build_ytdlp_profiles(
              "sort": None, "extra": []},
         ]
 
+    # yt-dlp keeps its own choice of YouTube clients current with each release; a
+    # client pinned here goes stale, so the pinned ones are only fallbacks.
     profiles: List[dict] = [
+        {
+            "name": names["default"],
+            "format": progressive_format,
+            "sort": sort,
+            "extra": [],
+        },
         {
             "name": names["web"],
             "format": progressive_format,
@@ -271,6 +348,8 @@ def run_ytdlp_with_retries(
 
             last_stderr = r.stderr or ""
             last_error = summarize_ytdlp_error(last_stderr)
+            if is_final_ytdlp_error(last_stderr):
+                return False, last_stderr, last_error
 
         if success:
             break

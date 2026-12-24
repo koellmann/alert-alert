@@ -45,9 +45,6 @@ app = Flask(__name__, static_folder=str(INTERNAL_DIR / "static"))
 # Don't let browsers / QtWebEngine hold onto stale frontend assets across builds.
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-TEMP_DIR = BASE_DIR / "temp"
-DOWNLOADS_DIR = TEMP_DIR / "downloads"
-PROCESSING_DIR = TEMP_DIR / "processing"
 if platform.system() == "Windows":
     local_app_data = os.environ.get("LOCALAPPDATA")
     runtime_root_base = Path(local_app_data) if local_app_data else BASE_DIR
@@ -59,7 +56,30 @@ else:
 RUNTIME_BIN_DIR = RUNTIME_DIR / "bin"
 APP_STATE_DIR.mkdir(parents=True, exist_ok=True)
 SETTINGS_FILE = APP_STATE_DIR / "settings.json"
-DEFAULT_OUTPUT_DIR = BASE_DIR / "output"
+
+
+def is_writable_dir(path):
+    """True if a file can really be created in *path*. os.access gives wrong answers
+    on Windows, and tempfile retries a refused folder thousands of times."""
+    probe = Path(path) / f".write_test_{uuid.uuid4().hex}"
+    try:
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        probe.touch()
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+# The portable folder may sit somewhere read-only, such as Program Files.
+if is_writable_dir(BASE_DIR):
+    TEMP_DIR = BASE_DIR / "temp"
+    DEFAULT_OUTPUT_DIR = BASE_DIR / "output"
+else:
+    TEMP_DIR = APP_STATE_DIR / "temp"
+    DEFAULT_OUTPUT_DIR = Path.home() / "Videos" / "Alert Alert"
+DOWNLOADS_DIR = TEMP_DIR / "downloads"
+PROCESSING_DIR = TEMP_DIR / "processing"
 
 # Ensure directories exist
 for d in [DOWNLOADS_DIR, PROCESSING_DIR, RUNTIME_BIN_DIR]:
@@ -105,7 +125,10 @@ def get_output_dir():
     return path
 
 
-OUTPUT_DIR = get_output_dir()
+try:
+    OUTPUT_DIR = get_output_dir()
+except OSError:  # saved folder is on a drive that is gone; the user must still get in to change it
+    OUTPUT_DIR = DEFAULT_OUTPUT_DIR
 
 
 def set_output_dir(path_value):
@@ -251,6 +274,9 @@ def run_subprocess(cmd, timeout=30, text=True):
         "timeout": timeout,
         "env": get_env()
     }
+    if text:
+        # FFmpeg prints UTF-8 file names; the Windows code page cannot decode them all.
+        kwargs.update(encoding="utf-8", errors="replace")
     if platform.system() == "Windows":
         # Prevent console window from appearing
         startupinfo = subprocess.STARTUPINFO()
@@ -918,9 +944,9 @@ def run_deps_check(force=False):
                 print(f"  [OK] {name} found: {first_line}")
             else:
                 print(f"  [MISSING] {name} not found.")
-        except FileNotFoundError:
+        except (OSError, RuntimeError):
             results[name] = {"installed": False, "version": None, "path": None}
-            print(f"  [MISSING] {name} not found (FileNotFound).")
+            print(f"  [MISSING] {name} not found.")
         except subprocess.TimeoutExpired:
             results[name] = {"installed": False, "version": None, "path": None}
             print(f"  [TIMEOUT] {name} timed out.")
