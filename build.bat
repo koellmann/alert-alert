@@ -3,8 +3,9 @@ setlocal EnableExtensions
 REM Build script for deutschmark's Alert! Alert!
 REM Creates a standalone EXE using PyInstaller
 
-set "EXE_PATH=dist\alert-alert.exe"
+set "EXE_PATH=dist\alert-alert\alert-alert.exe"
 set "EXE_NAME=alert-alert.exe"
+set "ZIP_PATH=dist\alert-alert-windows-x64.zip"
 
 echo ========================================
 echo deutschmark's Alert! Alert! - Build EXE
@@ -60,12 +61,12 @@ if exist "%EXE_PATH%" (
 
 :exe_unlocked
 echo.
-echo Building EXE from AlertCreator.spec...
+echo Building portable app from AlertNative.spec...
 echo.
 
 REM Build with PyInstaller using the Spec file
 REM --clean ensures cache is cleared
-python -m PyInstaller --clean --noconfirm AlertCreator.spec
+python -m PyInstaller --clean --noconfirm AlertNative.spec
 if errorlevel 1 (
     echo.
     echo ========================================
@@ -76,14 +77,23 @@ if errorlevel 1 (
     exit /b 1
 )
 
+if exist "%ZIP_PATH%" del /F /Q "%ZIP_PATH%"
+powershell -NoProfile -Command "Compress-Archive -LiteralPath 'dist\alert-alert' -DestinationPath '%ZIP_PATH%' -CompressionLevel Optimal"
+if errorlevel 1 (
+    echo ERROR: Could not create the portable release archive.
+    pause
+    exit /b 1
+)
+
 echo.
 echo ========================================
 echo Build complete!
 echo.
-echo EXE location: dist\alert-alert.exe
+echo App location: dist\alert-alert\alert-alert.exe
+echo Release archive: %ZIP_PATH%
 echo.
-echo NOTE: EXE now launches the standalone desktop shell via desktop.py.
-echo       Rebuild after code changes so the embedded UI and backend stay in sync.
+echo NOTE: Distribute the ZIP, not a standalone EXE. The portable folder avoids
+echo       the self-extracting layout that Microsoft Defender misclassified.
 echo.
 echo NOTE: EXE now auto-installs missing FFmpeg/yt-dlp at runtime.
 echo Manual fallback (if needed):
