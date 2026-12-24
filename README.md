@@ -39,14 +39,14 @@ It's a native PySide6 (Qt Widgets) app — no web server, no embedded browser. T
 
 ### Download the app
 
-1. Grab `alert-alert.exe` from the [latest release](https://github.com/thedeutschmark/alert-alert/releases/latest).
+1. Grab `alert-alert.exe` from the [latest release](https://github.com/koellmann/alert-alert/releases/latest).
 2. Run it. Standalone — no Python needed.
 3. On first launch, if **FFmpeg** or **yt-dlp** aren't found, the app offers a one-click setup that downloads them for you from their official sources (nothing downloads until you click).
 
 ### Run from source
 
 ```bash
-git clone https://github.com/thedeutschmark/alert-alert.git
+git clone https://github.com/koellmann/alert-alert.git
 cd alert-alert
 pip install -r requirements.txt
 python native_app.py
@@ -106,13 +106,13 @@ Produces `dist/alert-alert.exe` (native build — `AlertNative.spec` excludes Qt
 
 <table>
 <tr><td align="center" width="56"><img src=".github/apps/pathos.svg" width="44" alt=""></td><td><a href="https://yourpathos.app"><b>Pathos</b></a><br>Worker-side job search with source-linked roles, evidence-checked resumes, and application tracking.</td></tr>
-<tr><td align="center" width="56"><img src=".github/apps/markskill.svg" width="44" alt=""></td><td><a href="https://github.com/thedevmark/markskill"><b>Markskill</b></a><br>A product-engineering skill for AI agents: trace behavior to its owner, fix root causes, shape interfaces around real tasks, and verify claims with evidence.</td></tr>
-<tr><td align="center" width="56"><img src=".github/apps/auto-iphone-uploader.svg" width="39" alt=""></td><td><a href="https://github.com/thedevmark/auto-iphone-uploader"><b>Auto iPhone Uploader</b></a><br>Write a video's title and captions once on your PC, then post it from the real apps on your iPhone. Early preview.</td></tr>
+<tr><td align="center" width="56"><img src=".github/apps/markskill.svg" width="44" alt=""></td><td><a href="https://github.com/koellmann/markskill"><b>Markskill</b></a><br>A product-engineering skill for AI agents: trace behavior to its owner, fix root causes, shape interfaces around real tasks, and verify claims with evidence.</td></tr>
+<tr><td align="center" width="56"><img src=".github/apps/auto-iphone-uploader.svg" width="39" alt=""></td><td><a href="https://github.com/koellmann/auto-iphone-uploader"><b>Auto iPhone Uploader</b></a><br>Write a video's title and captions once on your PC, then post it from the real apps on your iPhone. Early preview.</td></tr>
 <tr><td align="center" width="56"><img src=".github/apps/streamer-online.png" width="44" alt=""></td><td><a href="https://streamer.deutschmark.online"><b>Streamer Online</b></a><br>Build OBS scenes and browser-source overlays with connected streamer tools.</td></tr>
-<tr><td align="center" width="56"><img src=".github/apps/forgetmenot.png" width="32" alt=""></td><td><a href="https://github.com/thedevmark/forgetmenot"><b>ForgetMeNot</b></a><br>A local-first Twitch bot that remembers regulars, callbacks, and stream lore.</td></tr>
+<tr><td align="center" width="56"><img src=".github/apps/forgetmenot.png" width="32" alt=""></td><td><a href="https://github.com/koellmann/forgetmenot"><b>ForgetMeNot</b></a><br>A local-first Twitch bot that remembers regulars, callbacks, and stream lore.</td></tr>
 </table>
 
-<sub>All projects → <a href="https://github.com/thedevmark">github.com/thedevmark</a></sub>
+<sub>All projects → <a href="https://github.com/koellmann">github.com/koellmann</a></sub>
 
 ---
 
