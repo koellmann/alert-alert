@@ -2,7 +2,7 @@
   <img src="docs/hero.png" alt="Alert! Alert! — create consistent stream alerts from any source" width="100%">
 </p>
 
-**Create consistent stream alerts from any source. From idea to done, fast.**
+**Turn a video link or a file on your computer into a stream alert.**
 
 Alert! Alert! is a small native desktop app for streamers: pull in a clip from a URL or a local file, crop and trim it, and export a clean alert — without opening a full editor.
 
@@ -31,7 +31,7 @@ Alert! Alert! is a small native desktop app for streamers: pull in a clip from a
 - **Overrides** — swap in a separate audio track, or use a still image as the visual with the clip's audio.
 - **Batch queue** — line up multiple clips, each with its own crop/trim/overrides, and Export All in one go.
 
-It's a native PySide6 (Qt Widgets) app — no web server, no embedded browser. The packaged exe is ~70 MB and launches instantly.
+It's a native PySide6 (Qt Widgets) app — no web server, no embedded browser. The packaged exe is about 70 MB.
 
 ---
 
