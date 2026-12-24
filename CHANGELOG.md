@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Replaced the unsigned PyInstaller one-file release with a portable folder ZIP. The release executable no longer contains a large self-extracting overlay, UPX is disabled, and Windows product/version metadata is embedded.
+- Removed automatic Chrome, Edge, and Firefox cookie access from the yt-dlp retry profiles. Authenticated media must be supplied as a local file.
+- Added publisher-checksum verification for downloaded FFmpeg, yt-dlp, and Deno artifacts. A mismatched or missing SHA-256 digest aborts installation and removes the partial file.
+- Pinned the release build dependencies and added a mandatory Microsoft Defender scan before a release archive can be uploaded.
+- Release archives now include a companion SHA-256 file; the workflow removes the legacy standalone executable when rebuilding a tag.
+
 ### Changed
 - **License**: Relicensed from AGPL-3.0 to **Apache License 2.0**. AGPL's network-use clause did not apply meaningfully to a desktop-only app; Apache 2.0 better fits the project's posture (thin frontend orchestrating third-party tools) with explicit warranty disclaimer, limitation of liability, and patent grant. See `LICENSE`.
 - **THIRD_PARTY_NOTICES**: Rewritten to make clear that Alert! Alert! does not contain any video-downloading code &mdash; URL loading is delegated to the independent yt-dlp project, which is fetched from upstream on demand and not bundled or modified.

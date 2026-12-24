@@ -31,7 +31,7 @@ Alert! Alert! is a small native desktop app for streamers: pull in a clip from a
 - **Overrides** — swap in a separate audio track, or use a still image as the visual with the clip's audio.
 - **Batch queue** — line up multiple clips, each with its own crop/trim/overrides, and Export All in one go.
 
-It's a native PySide6 (Qt Widgets) app — no web server, no embedded browser. The packaged exe is ~70 MB and launches instantly.
+It's a native PySide6 (Qt Widgets) app — no web server and no embedded browser. Windows releases use a portable folder so the app does not need a self-extracting executable.
 
 ---
 
@@ -39,9 +39,11 @@ It's a native PySide6 (Qt Widgets) app — no web server, no embedded browser. T
 
 ### Download the app
 
-1. Grab `alert-alert.exe` from the [latest release](https://github.com/thedeutschmark/alert-alert/releases/latest).
-2. Run it. Standalone — no Python needed.
-3. On first launch, if **FFmpeg** or **yt-dlp** aren't found, the app offers a one-click setup that downloads them for you from their official sources (nothing downloads until you click).
+1. Grab `alert-alert-windows-x64.zip` from the [latest release](https://github.com/thedeutschmark/alert-alert/releases/latest).
+2. Extract the whole archive, then run `alert-alert\alert-alert.exe`. Keep the `_internal` folder beside the executable; Python is not required.
+3. On first launch, if **FFmpeg** or **yt-dlp** aren't found, the app offers a one-click setup. Nothing downloads until you click, and every downloaded tool must match its publisher-provided SHA-256 checksum before Alert! Alert! installs or runs it.
+
+The release also includes `alert-alert-windows-x64.zip.sha256` so you can verify the archive itself.
 
 ### Run from source
 
@@ -78,20 +80,22 @@ Requirements: Windows (primary target), Python 3.10+, and internet access for UR
 
 - **Take the tour** — replay the guided walkthrough (loads a sample clip if your queue is empty).
 - **Check dependencies** — see FFmpeg / ffprobe / yt-dlp status anytime.
-- **Update yt-dlp** — pull the latest yt-dlp so YouTube changes don't break downloads.
+- **Update yt-dlp** — pull the latest yt-dlp and verify its publisher checksum before replacing the installed copy.
 - **Show log terminal** — open a console alongside the app for live logs (off by default; also `--console` on launch).
 - **Open Output Folder**, **About**.
 
 ---
 
-## Building the exe
+## Building the Windows release
 
 ```bash
-pip install -r requirements.txt pyinstaller
+pip install -r requirements-build.txt
 python -m PyInstaller --clean --noconfirm AlertNative.spec
 ```
 
-Produces `dist/alert-alert.exe` (native build — `AlertNative.spec` excludes QtWebEngine). Pushing a `v*` tag also builds and attaches the exe via GitHub Actions.
+Produces `dist/alert-alert/alert-alert.exe`. Run `build.bat` to also create `dist/alert-alert-windows-x64.zip`. `AlertNative.spec` excludes QtWebEngine, disables UPX, embeds Windows product/version metadata, and builds a normal portable folder instead of a self-extracting one-file executable.
+
+Pushing a `v*` tag builds the portable archive with pinned tooling, scans the complete folder with Microsoft Defender, and publishes the ZIP plus its SHA-256 file. The workflow does not publish a standalone executable.
 
 ---
 
@@ -99,6 +103,7 @@ Produces `dist/alert-alert.exe` (native build — `AlertNative.spec` excludes Qt
 
 - **Downloads/exports fail on a fresh machine** → FFmpeg or yt-dlp isn't installed. Use the first-run setup prompt, or install them yourself.
 - **YouTube URL won't download** → run **Update yt-dlp** from the App menu; install optional `deno` if challenge handling still fails.
+- **Authenticated or age-restricted URL** → Alert! Alert! does not read browser cookies. Download content you are authorized to use separately, then add the local file.
 
 ---
 
