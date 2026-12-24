@@ -88,7 +88,6 @@ _AUDIO_NAMES = {
     "mweb": "mweb client",
     "tv_embedded": "tv embedded client",
     "challenge": "web + challenge solver",
-    "browser": "{browser} cookies",
     "compatibility_yt": "compatibility format",
     "fallback_standard": "standard",
     "fallback_compat": "compatibility",
@@ -100,7 +99,6 @@ _VIDEO_NAMES = {
     "mweb": "mweb progressive",
     "tv_embedded": "tv embedded progressive",
     "challenge": "web progressive + challenge solver",
-    "browser": "{browser} cookies progressive",
     "adaptive_merge": "web adaptive merge",
     "compatibility_yt": "compatibility adaptive",
     "fallback_standard": "standard",
@@ -200,19 +198,6 @@ def build_ytdlp_profiles(
                 "sort": sort,
                 "extra": [
                     "--remote-components", "ejs:github",
-                    "--extractor-args", "youtube:player_client=web",
-                ],
-            }
-        )
-
-    for browser in ["chrome", "edge", "firefox"]:
-        profiles.append(
-            {
-                "name": names["browser"].format(browser=browser),
-                "format": progressive_format,
-                "sort": sort,
-                "extra": [
-                    "--cookies-from-browser", browser,
                     "--extractor-args", "youtube:player_client=web",
                 ],
             }

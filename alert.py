@@ -108,8 +108,9 @@ def register_alert_routes(app):
                 if youtube:
                     if looks_like_age_restricted_issue(last_stderr):
                         hint = (
-                            "Age-restricted videos require a logged-in, age-verified YouTube account. "
-                            "Sign in to YouTube in Chrome or Edge with that account, then retry."
+                            "Authenticated or age-restricted videos are not accessed through browser "
+                            "cookies. Download content you are authorized to use separately, then add "
+                            "the local file."
                         )
                         last_error = f"{last_error}. {hint}"
                     elif looks_like_youtube_challenge_issue(last_stderr):
@@ -119,7 +120,7 @@ def register_alert_routes(app):
                         )
                         if not has_deno_runtime():
                             hint += "Install Deno (`winget install DenoLand.Deno`) for challenge solving. "
-                        hint += "If this video is restricted, sign in to YouTube in Chrome/Edge and retry."
+                        hint += "Authenticated or restricted videos must be added as local files."
                         last_error = f"{last_error}. {hint}"
 
                 jobs[job_id] = {"status": "error", "error": last_error}

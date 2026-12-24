@@ -946,7 +946,8 @@ YTDLP_SOURCE_URL = "https://github.com/yt-dlp/yt-dlp"
 class DepsConsentOverlay(GradientBackdrop):
     """Full-screen, non-dismissable-until-resolved consent panel — the first
     pre-onboarding step when tools are missing. Nothing downloads until the user
-    explicitly clicks "Download & Install" (we fetch third-party software for them)."""
+    explicitly clicks "Download & Install". Publisher checksums are verified
+    before any downloaded executable is installed or launched."""
 
     def __init__(self, parent, results, on_install, on_continue):
         super().__init__(parent)  # GradientBackdrop: full-screen branded backdrop
@@ -977,14 +978,15 @@ class DepsConsentOverlay(GradientBackdrop):
 
         if self._missing:
             body = QLabel("These power downloading and exporting clips. We'll fetch the missing ones "
-                          "from their official sources — nothing downloads until you click.")
+                          "from their official sources and verify their checksums — nothing downloads "
+                          "until you click.")
         else:
             body = QLabel("FFmpeg and yt-dlp are installed and ready. Re-download them if something "
                           "seems off, or continue.")
         body.setObjectName("welcomeSub"); body.setWordWrap(True); body.setAlignment(Qt.AlignCenter)
         body.setFixedWidth(440)
 
-        sources = QLabel("From their official sources — FFmpeg (gyan.dev) · yt-dlp (github.com/yt-dlp)")
+        sources = QLabel("Verified with publisher SHA-256 — FFmpeg (gyan.dev) · yt-dlp (github.com/yt-dlp)")
         sources.setObjectName("depsSources"); sources.setWordWrap(True); sources.setAlignment(Qt.AlignCenter)
         sources.setFixedWidth(440)
 
