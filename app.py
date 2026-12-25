@@ -948,8 +948,9 @@ def run_deps_check(force=False):
             results[name] = {"installed": False, "version": None, "path": None}
             print(f"  [MISSING] {name} not found.")
         except subprocess.TimeoutExpired:
-            results[name] = {"installed": False, "version": None, "path": None}
-            print(f"  [TIMEOUT] {name} timed out.")
+            # It did start, so it is there: a busy PC is not a missing tool.
+            results[name] = {"installed": True, "version": None, "path": path}
+            print(f"  [SLOW] {name} did not answer in time.")
 
     # Update global cache
     DEPS_CACHE.clear()
