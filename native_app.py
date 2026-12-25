@@ -1530,11 +1530,14 @@ class Segmented(QFrame):
             b.setAccessibleName(f"{label}: {text}" if label else text)
             b.setFocusPolicy(Qt.TabFocus if on else Qt.NoFocus)
             b.setChecked(on)
-            b.clicked.connect(lambda _c=False, val=v: self._select(val))
+            # toggled, not clicked: screen readers switch the button without a click
+            b.toggled.connect(lambda on, val=v: on and self._select(val))
             self._group.addButton(b)
             lay.addWidget(b, 1); self._btns.append(b)
 
     def _select(self, v):
+        if v == self._value:
+            return
         self._value = v
         self._btns[self._items.index(v)].setChecked(True)
         self.changed.emit(v)
@@ -1750,6 +1753,8 @@ class MainWindow(QMainWindow):
             chips.addWidget(b, i // 4, i % 4)
             self.ratio_btns[name] = b
         self.ratio_btns["Original"].setChecked(True)
+        for name, b in self.ratio_btns.items():
+            b.toggled.connect(lambda on, n=name: on and self.set_ratio(n))
         cg.addLayout(chips)
         zr = QHBoxLayout(); zr.setSpacing(10)
         self.zoom = Slider(30, 100, 100)
