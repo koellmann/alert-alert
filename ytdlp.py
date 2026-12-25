@@ -59,6 +59,8 @@ def is_final_ytdlp_error(stderr_text: str) -> bool:
         "unsupported url",
         "failed to resolve",
         "getaddrinfo failed",
+        "network is unreachable",
+        "failed to establish a new connection",
         "this video is unavailable",
         "private video",
         "video has been removed",
@@ -103,8 +105,8 @@ def explain_download_error(stderr_text: str, url: str = "") -> str:
     if has("private video", "this video is private"):
         return "That video is private."
     if has("login required", "log in", "sign in", "cookies", "registered users", "members-only"):
-        return (f"{site_or} asks for a sign-in to show this video, so it can't be downloaded here. "
-                "Save the video yourself, then use Add file.")
+        return (f"{site_or} asks for a sign-in to show this video. Use App > Update yt-dlp, then try again. "
+                "If it still asks, save the video yourself and use Add file.")
     if has("video is unavailable", "video unavailable", "has been removed", "no longer available",
            "content is not available", "content isn't available", "not available in your",
            "http error 404", "terminated"):
