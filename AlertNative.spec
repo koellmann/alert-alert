@@ -19,7 +19,7 @@ from PyInstaller.utils.win32.versioninfo import (
 
 
 def _release_version():
-    raw = os.environ.get('ALERT_ALERT_VERSION', '3.20.0')
+    raw = os.environ.get('ALERT_ALERT_VERSION', '3.21.0')
     numbers = [int(part) for part in re.findall(r'\d+', raw)[:4]]
     numbers += [0] * (4 - len(numbers))
     numeric = tuple(numbers[:4])

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.0]
+
 ### Interface
 - One numbered path: 1 Clip, 2 Crop, 3 Trim, 4 Export. The export button and its status stay visible at every window size.
 - One amber accent, larger crop and trim handles, and plain words for every setting.
