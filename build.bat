@@ -45,7 +45,7 @@ if exist "%EXE_PATH%" (
         attrib -r -s -h "%EXE_PATH%" >nul 2>&1
         del /F /Q "%EXE_PATH%" >nul 2>&1
         if not exist "%EXE_PATH%" goto :exe_unlocked
-        echo Waiting for EXE lock to release... (%%I/10)
+        echo Waiting for EXE lock to release... ^(%%I/10^)
         timeout /t 1 /nobreak >nul
     )
 
