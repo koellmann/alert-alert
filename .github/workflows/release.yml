@@ -82,7 +82,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $scanner)) {
             throw "Microsoft Defender command-line scanner is unavailable."
           }
-          & $scanner -Scan -ScanType 3 -File "dist/alert-alert" -DisableRemediation
+          & $scanner -Scan -ScanType 3 -File (Resolve-Path -LiteralPath "dist/alert-alert").Path -DisableRemediation
           if ($LASTEXITCODE -ne 0) {
             throw "Microsoft Defender rejected the portable build (exit $LASTEXITCODE)."
           }
