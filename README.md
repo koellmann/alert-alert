@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/hero.png" alt="Alert! Alert! — create consistent stream alerts from any source" width="100%">
+  <img src="docs/hero.png" alt="Alert! Alert! — create consistent stream alerts from any source, in four steps: clip, crop, trim, export" width="100%">
 </p>
 
 **Create consistent stream alerts from any source. From idea to done, fast.**
@@ -23,13 +23,23 @@ Alert! Alert! is a small native desktop app for streamers: pull in a clip from a
 
 ## What it does
 
-- **Load** from a video URL (via yt-dlp) or a local file.
-- **Preview** natively — H.264 plays directly, no browser engine, no transcode workaround.
-- **Crop** with aspect-ratio presets (1:1, 16:9, 9:16, 4:3, 3:4, 21:9), zoom, and a draggable box with rule-of-thirds guides.
-- **Trim** right on the timeline — drag the in/out handles on the waveform scrubber, or use keyboard shortcuts.
-- **Export** a square alert: resolution + quality presets, audio normalize, fades, and an optional end-buffer freeze.
-- **Overrides** — swap in a separate audio track, or use a still image as the visual with the clip's audio.
-- **Batch queue** — line up multiple clips, each with its own crop/trim/overrides, and Export All in one go.
+<p align="center">
+  <img src="docs/editor.png" alt="The editor: the clip list, the preview with its crop box, the trim timeline and the export settings" width="100%">
+</p>
+
+1. **Clip** — paste a video URL (via yt-dlp), pick a local file, or drop files on the window.
+2. **Crop** — choose a shape (1:1, 16:9, 9:16, 4:3, 3:4, 21:9), then drag or resize the box. The export is square; other shapes get black bars.
+3. **Trim** — drag the handles on the waveform, or use the keyboard.
+4. **Export** — pick size and quality, even out the volume, add fades, and freeze the last frame for up to 5 seconds. You can cancel at any time.
+
+Two extras when you need them:
+
+- **Swap sound or picture** — use a separate audio track, or an image in place of the video.
+- **Batch** — line up several clips, each with its own crop, trim and swaps, and **Export all** in one go.
+
+<p align="center">
+  <img src="docs/add-clip.png" alt="The start screen: paste a link or add a file" width="70%">
+</p>
 
 It's a native PySide6 (Qt Widgets) app — no web server and no embedded browser. Windows releases use a portable folder so the app does not need a self-extracting executable.
 
@@ -68,21 +78,23 @@ Requirements: Windows (primary target), Python 3.10+, and internet access for UR
 | `,` / `.` | Nudge ∓0.1s |
 | `J` / `L` | Seek ∓5s |
 | `Home` / `End` | Jump to start / end |
+| `Shift`+arrows | Move the crop box |
 | `↑` / `↓` | Volume up / down |
-| `+` / `−` | Zoom in / out |
+| `+` / `−` | Make the crop box larger / smaller |
 | `R` | Reset crop to Original |
 | `PgUp` / `PgDn` | Previous / next clip in queue |
-| `Ctrl`+`E` | Export All |
+| `Ctrl`+`E` | Export all |
+| `Tab` | Move through every control; arrow keys choose inside a row of options |
 
 ---
 
 ## Menu
 
-- **Take the tour** — replay the guided walkthrough (loads a sample clip if your queue is empty).
-- **Check dependencies** — see FFmpeg / ffprobe / yt-dlp status anytime.
+- **Open output folder**, **Set save folder…** — where your alerts go.
+- **Check dependencies** — see FFmpeg / ffprobe / yt-dlp status anytime, and install what is missing.
 - **Update yt-dlp** — pull the latest yt-dlp and verify its publisher checksum before replacing the installed copy.
 - **Show log terminal** — open a console alongside the app for live logs (off by default; also `--console` on launch).
-- **Open Output Folder**, **About**.
+- **Take the tour** — replay the guided walkthrough (loads a sample clip if your queue is empty).
 
 ---
 
@@ -102,7 +114,7 @@ Pushing a `v*` tag builds the portable archive with pinned tooling, scans the co
 ## Troubleshooting
 
 - **Downloads/exports fail on a fresh machine** → FFmpeg or yt-dlp isn't installed. Use the first-run setup prompt, or install them yourself.
-- **YouTube URL won't download** → run **Update yt-dlp** from the App menu; install optional `deno` if challenge handling still fails.
+- **A link won't download, or the site asks for a sign-in** → run **Update yt-dlp** from the App menu first; sites change often and old versions stop working. For YouTube, install optional `deno` if it still fails.
 - **Authenticated or age-restricted URL** → Alert! Alert! does not read browser cookies. Download content you are authorized to use separately, then add the local file.
 
 ---

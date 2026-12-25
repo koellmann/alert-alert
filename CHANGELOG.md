@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Interface
+- One numbered path: 1 Clip, 2 Crop, 3 Trim, 4 Export. The export button and its status stay visible at every window size.
+- One amber accent, larger crop and trim handles, and plain words for every setting.
+- Downloads and exports show real progress and can be cancelled. A cancelled export leaves no file.
+- Every control works from the keyboard. `Shift`+arrows move the crop box.
+- Errors say what happened and what to do next.
+- The window fits 860 × 460 and up, and 100, 150 and 200 percent display scaling.
+
+### Fixed
+- "Get started" no longer hangs on a PC without FFmpeg and yt-dlp.
+- Adding several files at once, or closing the window during an export, no longer crashes the app.
+- Rotated phone videos and GIF pictures now export.
+- The app starts when the saved output folder is on a missing drive, and uses `Videos\Alert Alert` when its own folder is read-only.
+- Exports match the trim to within one frame, keep sound and picture in sync, and write 48 kHz sound.
+- Links that cannot work stop at the first attempt instead of running through every fallback.
+- Temporary waveform images are no longer written beside your videos.
+
 ### Security
 - Replaced the unsigned PyInstaller one-file release with a portable folder ZIP. The release executable no longer contains a large self-extracting overlay, UPX is disabled, and Windows product/version metadata is embedded.
 - Removed automatic Chrome, Edge, and Firefox cookie access from the yt-dlp retry profiles. Authenticated media must be supplied as a local file.
