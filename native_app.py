@@ -154,11 +154,21 @@ class CropItem(QGraphicsRectItem):
 
     def boundingRect(self):
         s = self._scene_px(self.GRAB)
-        return self.rect().adjusted(-s, -s, s, s)
+        return self.rect().united(self._bounds).adjusted(-s, -s, s, s)
+
+    def shape(self):
+        s = self._scene_px(self.GRAB)
+        path = QPainterPath()
+        path.addRect(self.rect().adjusted(-s, -s, s, s))
+        return path
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.Antialiasing, True)
         r = self.rect()
+        # Dim what the crop leaves out. Painted here, under the handles.
+        outside = QPainterPath(); outside.addRect(self._bounds)
+        inside = QPainterPath(); inside.addRect(r)
+        painter.fillPath(outside.subtracted(inside), QColor(6, 11, 18, 165))
         pen = QPen(QColor(ACCENT))
         pen.setCosmetic(True)
         pen.setWidth(2)
@@ -366,20 +376,6 @@ class CropView(QGraphicsView):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.fit()
-
-    def drawForeground(self, painter, rect):
-        # dim everything in the video frame except the crop hole
-        if not self._w or self._still:
-            return
-        frame = QRectF(0, 0, self._w, self._h)
-        crop = self.crop.rect().intersected(frame)
-        painter.setBrush(QColor(6, 11, 18, 165))
-        painter.setPen(Qt.NoPen)
-        # four bands around the crop
-        painter.drawRect(QRectF(frame.left(), frame.top(), frame.width(), crop.top() - frame.top()))
-        painter.drawRect(QRectF(frame.left(), crop.bottom(), frame.width(), frame.bottom() - crop.bottom()))
-        painter.drawRect(QRectF(frame.left(), crop.top(), crop.left() - frame.left(), crop.height()))
-        painter.drawRect(QRectF(crop.right(), crop.top(), frame.right() - crop.right(), crop.height()))
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -2317,6 +2313,7 @@ class MainWindow(QMainWindow):
         self.player.play(); self.player.pause()  # show first frame but start paused (no loud autoplay loop)
         self.scrub.set_min_gap(0.1 / it.duration)
         self.scrub.set_position(self.trim_in / it.duration)
+        self.time_lbl.setText(f"{self._fmt(self.trim_in)} / {self._fmt(it.duration)}")
         self._set_steps_enabled(True)   # steps come alive once a clip is loaded
         self._refresh_fades()
         self._update_trim_lbl(); self._update_ovr_lbl()
@@ -2806,7 +2803,7 @@ QPushButton#primary:pressed {{ background: {ACCENT_LO}; border-color: {ACCENT_LO
 QPushButton#primary:focus {{ border-color: {TEXT}; }}
 QPushButton#primary:disabled {{ background: {RAISED}; border-color: {RAISED}; color: {DIM}; }}
 QPushButton#primary[busy="true"] {{ background: {RAISED}; border-color: {ACCENT}; color: {TEXT}; }}
-QPushButton#link {{ background: transparent; border: 1px solid transparent; color: {ACCENT}; padding: 2px 4px; }}
+QPushButton#link {{ background: transparent; border: 1px solid transparent; color: {ACCENT}; padding: 2px; }}
 QPushButton#link:hover {{ color: {ACCENT_HI}; }}
 QPushButton#link:focus {{ border-color: {TEXT}; }}
 QPushButton#chip {{ padding: 6px 4px; }}
