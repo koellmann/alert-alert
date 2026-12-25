@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.0]
+
+### Interface
+- One numbered path: 1 Clip, 2 Crop, 3 Trim, 4 Export. The export button and its status stay visible at every window size.
+- One amber accent, larger crop and trim handles, and plain words for every setting.
+- Downloads and exports show real progress and can be cancelled. A cancelled export leaves no file.
+- Every control works from the keyboard. `Shift`+arrows move the crop box.
+- Errors say what happened and what to do next.
+- The window fits 860 × 460 and up, and 100, 150 and 200 percent display scaling.
+
+### Fixed
+- "Get started" no longer hangs on a PC without FFmpeg and yt-dlp.
+- Adding several files at once, or closing the window during an export, no longer crashes the app.
+- Rotated phone videos and GIF pictures now export.
+- The app starts when the saved output folder is on a missing drive, and uses `Videos\Alert Alert` when its own folder is read-only.
+- Exports match the trim to within one frame, keep sound and picture in sync, and write 48 kHz sound.
+- Links that cannot work stop at the first attempt instead of running through every fallback.
+- Temporary waveform images are no longer written beside your videos.
+
+### Security
+- Replaced the unsigned PyInstaller one-file release with a portable folder ZIP. The release executable no longer contains a large self-extracting overlay, UPX is disabled, and Windows product/version metadata is embedded.
+- Removed automatic Chrome, Edge, and Firefox cookie access from the yt-dlp retry profiles. Authenticated media must be supplied as a local file.
+- Added publisher-checksum verification for downloaded FFmpeg, yt-dlp, and Deno artifacts. A mismatched or missing SHA-256 digest aborts installation and removes the partial file.
+- Pinned the release build dependencies and added a mandatory Microsoft Defender scan before a release archive can be uploaded.
+- Release archives now include a companion SHA-256 file; the workflow removes the legacy standalone executable when rebuilding a tag.
+
 ### Changed
 - **License**: Relicensed from AGPL-3.0 to **Apache License 2.0**. AGPL's network-use clause did not apply meaningfully to a desktop-only app; Apache 2.0 better fits the project's posture (thin frontend orchestrating third-party tools) with explicit warranty disclaimer, limitation of liability, and patent grant. See `LICENSE`.
 - **THIRD_PARTY_NOTICES**: Rewritten to make clear that Alert! Alert! does not contain any video-downloading code &mdash; URL loading is delegated to the independent yt-dlp project, which is fetched from upstream on demand and not bundled or modified.

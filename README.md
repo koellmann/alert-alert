@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/hero.png" alt="Alert! Alert! — create consistent stream alerts from any source" width="100%">
+  <img src="docs/hero.png" alt="Alert! Alert! — create consistent stream alerts from any source, in four steps: clip, crop, trim, export" width="100%">
 </p>
 
 **Turn a video link or a file on your computer into a stream alert.**
@@ -23,15 +23,25 @@ Alert! Alert! is a small native desktop app for streamers: pull in a clip from a
 
 ## What it does
 
-- **Load** from a video URL (via yt-dlp) or a local file.
-- **Preview** natively — H.264 plays directly, no browser engine, no transcode workaround.
-- **Crop** with aspect-ratio presets (1:1, 16:9, 9:16, 4:3, 3:4, 21:9), zoom, and a draggable box with rule-of-thirds guides.
-- **Trim** right on the timeline — drag the in/out handles on the waveform scrubber, or use keyboard shortcuts.
-- **Export** a square alert: resolution + quality presets, audio normalize, fades, and an optional end-buffer freeze.
-- **Overrides** — swap in a separate audio track, or use a still image as the visual with the clip's audio.
-- **Batch queue** — line up multiple clips, each with its own crop/trim/overrides, and Export All in one go.
+<p align="center">
+  <img src="docs/editor.png" alt="The editor: the clip list, the preview with its crop box, the trim timeline and the export settings" width="100%">
+</p>
 
-It's a native PySide6 (Qt Widgets) app — no web server, no embedded browser. The packaged exe is about 70 MB.
+1. **Clip** — paste a video URL (via yt-dlp), pick a local file, or drop files on the window.
+2. **Crop** — choose a shape (1:1, 16:9, 9:16, 4:3, 3:4, 21:9), then drag or resize the box. The export is square; other shapes get black bars.
+3. **Trim** — drag the handles on the waveform, or use the keyboard.
+4. **Export** — pick size and quality, even out the volume, add fades, and freeze the last frame for up to 5 seconds. You can cancel at any time.
+
+Two extras when you need them:
+
+- **Swap sound or picture** — use a separate audio track, or an image in place of the video.
+- **Batch** — line up several clips, each with its own crop, trim and swaps, and **Export all** in one go.
+
+<p align="center">
+  <img src="docs/add-clip.png" alt="The start screen: paste a link or add a file" width="70%">
+</p>
+
+It's a native PySide6 (Qt Widgets) app — no web server and no embedded browser. Windows releases use a portable folder so the app does not need a self-extracting executable.
 
 ---
 
@@ -39,9 +49,11 @@ It's a native PySide6 (Qt Widgets) app — no web server, no embedded browser. T
 
 ### Download the app
 
-1. Grab `alert-alert.exe` from the [latest release](https://github.com/koellmann/alert-alert/releases/latest).
-2. Run it. Standalone — no Python needed.
-3. On first launch, if **FFmpeg** or **yt-dlp** aren't found, the app offers a one-click setup that downloads them for you from their official sources (nothing downloads until you click).
+1. Grab `alert-alert-windows-x64.zip` from the [latest release](https://github.com/koellmann/alert-alert/releases/latest).
+2. Extract the whole archive, then run `alert-alert\alert-alert.exe`. Keep the `_internal` folder beside the executable; Python is not required.
+3. On first launch, if **FFmpeg** or **yt-dlp** aren't found, the app offers a one-click setup. Nothing downloads until you click, and every downloaded tool must match its publisher-provided SHA-256 checksum before Alert! Alert! installs or runs it.
+
+The release also includes `alert-alert-windows-x64.zip.sha256` so you can verify the archive itself.
 
 ### Run from source
 
@@ -66,39 +78,44 @@ Requirements: Windows (primary target), Python 3.10+, and internet access for UR
 | `,` / `.` | Nudge ∓0.1s |
 | `J` / `L` | Seek ∓5s |
 | `Home` / `End` | Jump to start / end |
+| `Shift`+arrows | Move the crop box |
 | `↑` / `↓` | Volume up / down |
-| `+` / `−` | Zoom in / out |
+| `+` / `−` | Make the crop box larger / smaller |
 | `R` | Reset crop to Original |
 | `PgUp` / `PgDn` | Previous / next clip in queue |
-| `Ctrl`+`E` | Export All |
+| `Ctrl`+`E` | Export all |
+| `Tab` | Move through every control; arrow keys choose inside a row of options |
 
 ---
 
 ## Menu
 
-- **Take the tour** — replay the guided walkthrough (loads a sample clip if your queue is empty).
-- **Check dependencies** — see FFmpeg / ffprobe / yt-dlp status anytime.
-- **Update yt-dlp** — pull the latest yt-dlp so YouTube changes don't break downloads.
+- **Open output folder**, **Set save folder…** — where your alerts go.
+- **Check dependencies** — see FFmpeg / ffprobe / yt-dlp status anytime, and install what is missing.
+- **Update yt-dlp** — pull the latest yt-dlp and verify its publisher checksum before replacing the installed copy.
 - **Show log terminal** — open a console alongside the app for live logs (off by default; also `--console` on launch).
-- **Open Output Folder**, **About**.
+- **Take the tour** — replay the guided walkthrough (loads a sample clip if your queue is empty).
 
 ---
 
-## Building the exe
+## Building the Windows release
 
 ```bash
-pip install -r requirements.txt pyinstaller
+pip install -r requirements-build.txt
 python -m PyInstaller --clean --noconfirm AlertNative.spec
 ```
 
-Produces `dist/alert-alert.exe` (native build — `AlertNative.spec` excludes QtWebEngine). Pushing a `v*` tag also builds and attaches the exe via GitHub Actions.
+Produces `dist/alert-alert/alert-alert.exe`. Run `build.bat` to also create `dist/alert-alert-windows-x64.zip`. `AlertNative.spec` excludes QtWebEngine, disables UPX, embeds Windows product/version metadata, and builds a normal portable folder instead of a self-extracting one-file executable.
+
+Pushing a `v*` tag builds the portable archive with pinned tooling, scans the complete folder with Microsoft Defender, and publishes the ZIP plus its SHA-256 file. The workflow does not publish a standalone executable.
 
 ---
 
 ## Troubleshooting
 
 - **Downloads/exports fail on a fresh machine** → FFmpeg or yt-dlp isn't installed. Use the first-run setup prompt, or install them yourself.
-- **YouTube URL won't download** → run **Update yt-dlp** from the App menu; install optional `deno` if challenge handling still fails.
+- **A link won't download, or the site asks for a sign-in** → run **Update yt-dlp** from the App menu first; sites change often and old versions stop working. For YouTube, install optional `deno` if it still fails.
+- **Authenticated or age-restricted URL** → Alert! Alert! does not read browser cookies. Download content you are authorized to use separately, then add the local file.
 
 ---
 

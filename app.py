@@ -11,6 +11,7 @@ import threading
 import shutil
 import zipfile
 import importlib
+import hashlib
 from functools import lru_cache
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -44,9 +45,6 @@ app = Flask(__name__, static_folder=str(INTERNAL_DIR / "static"))
 # Don't let browsers / QtWebEngine hold onto stale frontend assets across builds.
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
-TEMP_DIR = BASE_DIR / "temp"
-DOWNLOADS_DIR = TEMP_DIR / "downloads"
-PROCESSING_DIR = TEMP_DIR / "processing"
 if platform.system() == "Windows":
     local_app_data = os.environ.get("LOCALAPPDATA")
     runtime_root_base = Path(local_app_data) if local_app_data else BASE_DIR
@@ -58,7 +56,30 @@ else:
 RUNTIME_BIN_DIR = RUNTIME_DIR / "bin"
 APP_STATE_DIR.mkdir(parents=True, exist_ok=True)
 SETTINGS_FILE = APP_STATE_DIR / "settings.json"
-DEFAULT_OUTPUT_DIR = BASE_DIR / "output"
+
+
+def is_writable_dir(path):
+    """True if a file can really be created in *path*. os.access gives wrong answers
+    on Windows, and tempfile retries a refused folder thousands of times."""
+    probe = Path(path) / f".write_test_{uuid.uuid4().hex}"
+    try:
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        probe.touch()
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+# The portable folder may sit somewhere read-only, such as Program Files.
+if is_writable_dir(BASE_DIR):
+    TEMP_DIR = BASE_DIR / "temp"
+    DEFAULT_OUTPUT_DIR = BASE_DIR / "output"
+else:
+    TEMP_DIR = APP_STATE_DIR / "temp"
+    DEFAULT_OUTPUT_DIR = Path.home() / "Videos" / "Alert Alert"
+DOWNLOADS_DIR = TEMP_DIR / "downloads"
+PROCESSING_DIR = TEMP_DIR / "processing"
 
 # Ensure directories exist
 for d in [DOWNLOADS_DIR, PROCESSING_DIR, RUNTIME_BIN_DIR]:
@@ -67,8 +88,11 @@ for d in [DOWNLOADS_DIR, PROCESSING_DIR, RUNTIME_BIN_DIR]:
 NULL_DEVICE = "NUL" if platform.system() == "Windows" else "/dev/null"
 AUTO_INSTALL_SUPPORTED = platform.system() == "Windows"
 FFMPEG_WINDOWS_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+FFMPEG_WINDOWS_CHECKSUM_URL = FFMPEG_WINDOWS_URL + ".sha256"
 YTDLP_WINDOWS_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+YTDLP_WINDOWS_CHECKSUM_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
 DENO_WINDOWS_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+DENO_WINDOWS_CHECKSUM_URL = DENO_WINDOWS_URL + ".sha256sum"
 DEFAULT_APP_HOST = str(os.environ.get("ALERT_ALERT_HOST", "localhost") or "localhost").strip() or "localhost"
 try:
     DEFAULT_APP_PORT = int(str(os.environ.get("ALERT_ALERT_PORT", "3000") or "3000").strip())
@@ -101,7 +125,10 @@ def get_output_dir():
     return path
 
 
-OUTPUT_DIR = get_output_dir()
+try:
+    OUTPUT_DIR = get_output_dir()
+except OSError:  # saved folder is on a drive that is gone; the user must still get in to change it
+    OUTPUT_DIR = DEFAULT_OUTPUT_DIR
 
 
 def set_output_dir(path_value):
@@ -234,8 +261,8 @@ def _missing_tool_error(cmd):
     tool = Path(str(cmd[0] if isinstance(cmd, (list, tuple)) else cmd)).name
     tool = tool[:-4] if tool.lower().endswith(".exe") else tool
     return RuntimeError(
-        f"{tool} was not found. Open Dependency Setup and click "
-        f"'Auto Install Missing', or install {tool} and add it to your PATH."
+        f"{tool} was not found. Open the first-time setup and click "
+        f"'Download & Install', or install {tool} and add it to your PATH."
     )
 
 
@@ -247,6 +274,9 @@ def run_subprocess(cmd, timeout=30, text=True):
         "timeout": timeout,
         "env": get_env()
     }
+    if text:
+        # FFmpeg prints UTF-8 file names; the Windows code page cannot decode them all.
+        kwargs.update(encoding="utf-8", errors="replace")
     if platform.system() == "Windows":
         # Prevent console window from appearing
         startupinfo = subprocess.STARTUPINFO()
@@ -521,33 +551,79 @@ def _build_storage_payload():
     }
 
 
-def _download_file(url, dest_path, timeout=180, progress_cb=None):
+def _parse_sha256_manifest(text, filename=None):
+    """Return a SHA-256 digest from a standard checksum manifest.
+
+    When *filename* is supplied, only a line naming that exact basename is
+    accepted. This prevents accidentally validating an artifact against a
+    neighboring release asset's digest.
+    """
+    expected_name = Path(filename).name.lower() if filename else None
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        match = re.search(r"\b([0-9a-fA-F]{64})\b", line)
+        if not match:
+            continue
+        if expected_name:
+            normalized = line.replace("\\", "/").lower()
+            named = normalized.split()[-1].lstrip("*").rsplit("/", 1)[-1]
+            if named != expected_name:
+                continue
+        return match.group(1).lower()
+    target = f" for {filename}" if filename else ""
+    raise RuntimeError(f"Official checksum manifest did not contain a SHA-256 digest{target}.")
+
+
+def _fetch_expected_sha256(url, filename=None, timeout=30):
+    req = Request(url, headers={"User-Agent": "alert-alert/1.0"})
+    with urlopen(req, timeout=timeout) as response:
+        payload = response.read(1024 * 1024)
+    return _parse_sha256_manifest(payload.decode("utf-8", errors="replace"), filename)
+
+
+def _download_file(url, dest_path, expected_sha256, timeout=180, progress_cb=None):
     """Download url to dest_path.
 
     progress_cb(downloaded_bytes, total_bytes) is called as bytes arrive;
     total_bytes is 0 when the server doesn't report Content-Length.
+    The completed file is published atomically only after its SHA-256 matches
+    the digest obtained from the publisher's companion checksum manifest.
     """
+    dest_path = Path(dest_path)
+    partial_path = dest_path.with_name(dest_path.name + ".part")
     req = Request(url, headers={"User-Agent": "alert-alert/1.0"})
-    with urlopen(req, timeout=timeout) as response, open(dest_path, "wb") as out_file:
-        if progress_cb is None:
-            shutil.copyfileobj(response, out_file)
-            return
-        total = int(response.headers.get("Content-Length") or 0)
-        downloaded = 0
-        progress_cb(0, total)
-        while True:
-            chunk = response.read(65536)
-            if not chunk:
-                break
-            out_file.write(chunk)
-            downloaded += len(chunk)
-            progress_cb(downloaded, total)
+    digest = hashlib.sha256()
+    try:
+        with urlopen(req, timeout=timeout) as response, open(partial_path, "wb") as out_file:
+            total = int(response.headers.get("Content-Length") or 0)
+            downloaded = 0
+            if progress_cb is not None:
+                progress_cb(0, total)
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                out_file.write(chunk)
+                digest.update(chunk)
+                downloaded += len(chunk)
+                if progress_cb is not None:
+                    progress_cb(downloaded, total)
+        actual = digest.hexdigest()
+        if actual.lower() != str(expected_sha256).strip().lower():
+            raise RuntimeError(
+                f"Security check failed for {dest_path.name}: publisher checksum did not match."
+            )
+        os.replace(partial_path, dest_path)
+    except Exception:
+        partial_path.unlink(missing_ok=True)
+        raise
 
 
 def _install_ffmpeg_windows(progress_cb=None):
     """Download and extract ffmpeg/ffprobe into runtime bin."""
     archive_path = RUNTIME_DIR / "ffmpeg-release-essentials.zip"
-    _download_file(FFMPEG_WINDOWS_URL, archive_path, progress_cb=progress_cb)
+    expected = _fetch_expected_sha256(FFMPEG_WINDOWS_CHECKSUM_URL)
+    _download_file(FFMPEG_WINDOWS_URL, archive_path, expected, progress_cb=progress_cb)
 
     ffmpeg_member = None
     ffprobe_member = None
@@ -573,13 +649,15 @@ def _install_ffmpeg_windows(progress_cb=None):
 def _install_ytdlp_windows(progress_cb=None):
     """Download yt-dlp.exe into runtime bin."""
     dest = RUNTIME_BIN_DIR / "yt-dlp.exe"
-    _download_file(YTDLP_WINDOWS_URL, dest, progress_cb=progress_cb)
+    expected = _fetch_expected_sha256(YTDLP_WINDOWS_CHECKSUM_URL, "yt-dlp.exe")
+    _download_file(YTDLP_WINDOWS_URL, dest, expected, progress_cb=progress_cb)
 
 
 def _install_deno_windows():
     """Download and extract deno.exe into runtime bin."""
     archive_path = RUNTIME_DIR / "deno-windows.zip"
-    _download_file(DENO_WINDOWS_URL, archive_path)
+    expected = _fetch_expected_sha256(DENO_WINDOWS_CHECKSUM_URL)
+    _download_file(DENO_WINDOWS_URL, archive_path, expected)
 
     deno_member = None
     with zipfile.ZipFile(archive_path, "r") as zf:
@@ -866,12 +944,13 @@ def run_deps_check(force=False):
                 print(f"  [OK] {name} found: {first_line}")
             else:
                 print(f"  [MISSING] {name} not found.")
-        except FileNotFoundError:
+        except (OSError, RuntimeError):
             results[name] = {"installed": False, "version": None, "path": None}
-            print(f"  [MISSING] {name} not found (FileNotFound).")
+            print(f"  [MISSING] {name} not found.")
         except subprocess.TimeoutExpired:
-            results[name] = {"installed": False, "version": None, "path": None}
-            print(f"  [TIMEOUT] {name} timed out.")
+            # It did start, so it is there: a busy PC is not a missing tool.
+            results[name] = {"installed": True, "version": None, "path": path}
+            print(f"  [SLOW] {name} did not answer in time.")
 
     # Update global cache
     DEPS_CACHE.clear()
@@ -1035,8 +1114,8 @@ def _get_video_info(url):
 
     if looks_like_age_restricted_issue(last_err):
         last_err = (
-            f"{last_err}. Age-restricted videos require a logged-in, age-verified "
-            "YouTube account in Chrome/Edge."
+            f"{last_err}. Authenticated or age-restricted videos are not accessed "
+            "through browser cookies; add an authorized local file instead."
         )
     raise RuntimeError(last_err)
 
@@ -1128,8 +1207,8 @@ def download_separate_audio(job_dir, audio_url, audio_start_sec=None, audio_end_
         if youtube:
             if looks_like_age_restricted_issue(last_stderr):
                 last_error = (
-                    f"{last_error}. Age-restricted videos require a logged-in, age-verified "
-                    "YouTube account in Chrome/Edge. Sign in there and retry."
+                    f"{last_error}. Authenticated or age-restricted videos are not accessed "
+                    "through browser cookies; add an authorized local file instead."
                 )
             elif looks_like_youtube_challenge_issue(last_stderr):
                 hint = "Update yt-dlp (`pip install -U yt-dlp`) and retry."

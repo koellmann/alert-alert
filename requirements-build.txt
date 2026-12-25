@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# Keep release packaging reproducible. Update these deliberately and validate
+# the resulting portable folder with Microsoft Defender before publishing.
+pyinstaller==6.20.0
+pyinstaller-hooks-contrib==2026.6

@@ -26,6 +26,8 @@ class _FakeDownloadWorker(QObject):
     progress = Signal(str)
     finished_ok = Signal(str, str)  # (path, title)
     failed = Signal(str)
+    cancelled = Signal()
+    finished = Signal()
 
     last = None
 
@@ -36,6 +38,9 @@ class _FakeDownloadWorker(QObject):
 
     def start(self):
         pass
+
+    def wait(self, _ms=0):
+        return True
 
 
 class OnboardingAddBusyTest(unittest.TestCase):
